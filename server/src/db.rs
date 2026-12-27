@@ -5,9 +5,9 @@ use std::{fs, path::{Path, PathBuf}, time::Duration};
 use url::Url;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserRecord { pub id:i64,pub username:String,pub role:String,pub created_at:String }
+pub struct UserRecord { pub id:i64,pub username:String,pub role:String,pub created_at:String,pub auth_epoch:i64 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserAuthRecord { pub id:i64,pub username:String,pub password_hash:String,pub role:String }
+pub struct UserAuthRecord { pub id:i64,pub username:String,pub password_hash:String,pub role:String,pub auth_epoch:i64 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub device_id:String,pub owner_id:Option<i64>,pub name:String,pub remark:String,pub os:String,
@@ -112,13 +112,13 @@ impl Database {
     async fn ensure_schema(&self)->Result<(),String>{
         let (u,d)=match self.kind{
             DbKind::Sqlite=>(
-                "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'user',created_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'user',created_at TEXT NOT NULL,auth_epoch BIGINT NOT NULL DEFAULT 0)",
                 "CREATE TABLE IF NOT EXISTS devices(device_id TEXT PRIMARY KEY,owner_id INTEGER,name TEXT NOT NULL,remark TEXT NOT NULL DEFAULT '',os TEXT NOT NULL DEFAULT 'Windows',access_password TEXT NOT NULL DEFAULT '',monitors_json TEXT NOT NULL DEFAULT '[]',last_ip TEXT NOT NULL DEFAULT '',last_seen TEXT NOT NULL)"),
             DbKind::Postgres=>(
-                "CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,username VARCHAR(191) UNIQUE NOT NULL,password_hash TEXT NOT NULL,role VARCHAR(32) NOT NULL,created_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,username VARCHAR(191) UNIQUE NOT NULL,password_hash TEXT NOT NULL,role VARCHAR(32) NOT NULL,created_at TEXT NOT NULL,auth_epoch BIGINT NOT NULL DEFAULT 0)",
                 "CREATE TABLE IF NOT EXISTS devices(device_id VARCHAR(191) PRIMARY KEY,owner_id BIGINT,name TEXT NOT NULL,remark TEXT NOT NULL,os TEXT NOT NULL,access_password TEXT NOT NULL,monitors_json TEXT NOT NULL,last_ip TEXT NOT NULL,last_seen TEXT NOT NULL)"),
             DbKind::MySql=>(
-                "CREATE TABLE IF NOT EXISTS users(id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,username VARCHAR(191) COLLATE utf8mb4_bin UNIQUE NOT NULL,password_hash TEXT NOT NULL,role VARCHAR(32) NOT NULL,created_at TEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                "CREATE TABLE IF NOT EXISTS users(id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,username VARCHAR(191) COLLATE utf8mb4_bin UNIQUE NOT NULL,password_hash TEXT NOT NULL,role VARCHAR(32) NOT NULL,created_at TEXT NOT NULL,auth_epoch BIGINT NOT NULL DEFAULT 0) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
                 "CREATE TABLE IF NOT EXISTS devices(device_id VARCHAR(191) COLLATE utf8mb4_bin PRIMARY KEY,owner_id BIGINT NULL,name TEXT NOT NULL,remark TEXT NOT NULL,os TEXT NOT NULL,access_password TEXT NOT NULL,monitors_json LONGTEXT NOT NULL,last_ip TEXT NOT NULL,last_seen TEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),
         };
         if self.kind==DbKind::Sqlite{
@@ -127,6 +127,10 @@ impl Database {
         }
         sqlx::query(u).execute(&self.pool).await.map_err(failure("用户表初始化失败"))?;
         sqlx::query(d).execute(&self.pool).await.map_err(failure("设备表初始化失败"))?;
+        // Existing 0.4.0 databases gain a persisted account revocation counter.
+        if sqlx::query("SELECT auth_epoch FROM users WHERE 1=0").execute(&self.pool).await.is_err(){
+            sqlx::query("ALTER TABLE users ADD COLUMN auth_epoch BIGINT NOT NULL DEFAULT 0").execute(&self.pool).await.map_err(failure("账户授权版本字段升级失败"))?;
+        }
         Ok(())
     }
     pub async fn create_user(&self,username:&str,password_hash:&str,role:&str)->Result<UserRecord,String>{
@@ -134,22 +138,38 @@ impl Database {
         let now=Utc::now().to_rfc3339();let mut tx=self.pool.begin().await.map_err(failure("创建账户事务失败"))?;
         let insert=self.sql("INSERT INTO users(username,password_hash,role,created_at) VALUES (?,?,?,?)");
         sqlx::query(&insert).bind(username).bind(password_hash).bind(role).bind(&now).execute(&mut *tx).await.map_err(failure("用户名已存在或账户创建失败"))?;
-        let select=self.sql("SELECT id,username,role,created_at FROM users WHERE username=?");
+        let select=self.sql("SELECT id,username,role,created_at,auth_epoch FROM users WHERE username=?");
         let row=sqlx::query(&select).bind(username).fetch_one(&mut *tx).await.map_err(failure("读取新账户失败"))?;
         let rec=user_row(row).map_err(failure("账户数据格式不兼容"))?;
         tx.commit().await.map_err(failure("保存账户失败"))?;Ok(rec)
     }
     pub async fn find_user_by_username(&self,username:&str)->Result<Option<UserAuthRecord>,String>{
-        let q=self.sql("SELECT id,username,password_hash,role FROM users WHERE username=?");
+        let q=self.sql("SELECT id,username,password_hash,role,auth_epoch FROM users WHERE username=?");
         let row=sqlx::query(&q).bind(username).fetch_optional(&self.pool).await.map_err(failure("查询账户失败"))?;
-        row.map(|r|Ok(UserAuthRecord{id:r.try_get("id")?,username:text_col(&r,"username")?,password_hash:text_col(&r,"password_hash")?,role:text_col(&r,"role")?})).transpose().map_err(failure("账户数据格式不兼容"))
+        row.map(|r|Ok(UserAuthRecord{id:r.try_get("id")?,username:text_col(&r,"username")?,password_hash:text_col(&r,"password_hash")?,role:text_col(&r,"role")?,auth_epoch:r.try_get("auth_epoch")?})).transpose().map_err(failure("账户数据格式不兼容"))
+    }
+    pub async fn account_current(&self,id:i64,username:&str,role:&str,epoch:i64)->Result<bool,String>{
+        if epoch<0||!matches!(role,"admin"|"user"){return Ok(false)}
+        let q=self.sql("SELECT auth_epoch FROM users WHERE id=? AND username=? AND role=?");
+        let row=sqlx::query(&q).bind(id).bind(username).bind(role).fetch_optional(&self.pool).await.map_err(failure("账号授权检查失败"))?;
+        match row{Some(r)=>Ok(r.try_get::<i64,_>("auth_epoch").map_err(failure("账号授权版本数据无效"))?==epoch),None=>Ok(false)}
+    }
+    pub async fn account_policy(&self,id:i64,expected:i64,next:i64,password_hash:Option<&str>)->Result<(),String>{
+        let result=if let Some(hash)=password_hash{
+            let q=self.sql("UPDATE users SET auth_epoch=?,password_hash=? WHERE id=? AND role='user' AND auth_epoch=?");
+            sqlx::query(&q).bind(next).bind(hash).bind(id).bind(expected).execute(&self.pool).await
+        }else{
+            let q=self.sql("UPDATE users SET auth_epoch=? WHERE id=? AND role='user' AND auth_epoch=?");
+            sqlx::query(&q).bind(next).bind(id).bind(expected).execute(&self.pool).await
+        }.map_err(failure("账号管理操作失败"))?;
+        if result.rows_affected()!=1{return Err("账号状态已经变化或不是普通用户".into())}Ok(())
     }
     pub async fn update_user_password_hash(&self,id:i64,old:&str,new:&str)->Result<(),String>{
         let q=self.sql("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?");
         sqlx::query(&q).bind(new).bind(id).bind(old).execute(&self.pool).await.map_err(failure("更新账户安全哈希失败"))?;Ok(())
     }
     pub async fn list_users(&self)->Result<Vec<UserRecord>,String>{
-        sqlx::query("SELECT id,username,role,created_at FROM users ORDER BY id ASC").fetch_all(&self.pool).await.map_err(failure("读取用户列表失败"))?.into_iter().map(user_row).collect::<Result<_,_>>().map_err(failure("用户数据格式不兼容"))
+        sqlx::query("SELECT id,username,role,created_at,auth_epoch FROM users ORDER BY id ASC").fetch_all(&self.pool).await.map_err(failure("读取用户列表失败"))?.into_iter().map(user_row).collect::<Result<_,_>>().map_err(failure("用户数据格式不兼容"))
     }
     pub async fn upsert_device(&self,dev:&DeviceRecord)->Result<(),String>{
         let owner=dev.owner_id.ok_or_else(||"设备必须通过已登录账号登记".to_string())?;
@@ -205,8 +225,8 @@ impl Database {
         let mut tx=target.pool.begin().await.map_err(failure("目标事务启动失败"))?;
         let dst=snapshot_tx(&mut tx).await?;
         if !dst.users.is_empty()||!dst.devices.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
-        let uq=target.sql("INSERT INTO users(id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)");
-        for (u,hash) in &src.users{sqlx::query(&uq).bind(u.id).bind(&u.username).bind(hash).bind(&u.role).bind(&u.created_at).execute(&mut *tx).await.map_err(failure("目标用户数据迁移失败，事务未提交"))?;}
+        let uq=target.sql("INSERT INTO users(id,username,password_hash,role,created_at,auth_epoch) VALUES (?,?,?,?,?,?)");
+        for (u,hash) in &src.users{sqlx::query(&uq).bind(u.id).bind(&u.username).bind(hash).bind(&u.role).bind(&u.created_at).bind(u.auth_epoch).execute(&mut *tx).await.map_err(failure("目标用户数据迁移失败，事务未提交"))?;}
         let dq=target.sql("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES (?,?,?,?,?,?,?,?,?)");
         for d in &src.devices{sqlx::query(&dq).bind(&d.device_id).bind(d.owner_id).bind(&d.name).bind(&d.remark).bind(&d.os).bind(&d.access_password).bind(&d.monitors_json).bind(&d.last_ip).bind(&d.last_seen).execute(&mut *tx).await.map_err(failure("目标设备数据迁移失败，事务未提交"))?;}
         let readback=snapshot_tx(&mut tx).await?;
@@ -232,11 +252,11 @@ fn text_col(row:&AnyRow,col:&str)->Result<String,sqlx::Error>{
         }
     }
 }
-fn user_row(r:AnyRow)->Result<UserRecord,sqlx::Error>{Ok(UserRecord{id:r.try_get("id")?,username:text_col(&r,"username")?,role:text_col(&r,"role")?,created_at:text_col(&r,"created_at")?})}
+fn user_row(r:AnyRow)->Result<UserRecord,sqlx::Error>{Ok(UserRecord{id:r.try_get("id")?,username:text_col(&r,"username")?,role:text_col(&r,"role")?,created_at:text_col(&r,"created_at")?,auth_epoch:r.try_get("auth_epoch")?})}
 fn device_row(r:AnyRow)->Result<DeviceRecord,sqlx::Error>{Ok(DeviceRecord{device_id:text_col(&r,"device_id")?,owner_id:r.try_get("owner_id")?,name:text_col(&r,"name")?,remark:text_col(&r,"remark")?,os:text_col(&r,"os")?,access_password:text_col(&r,"access_password")?,monitors_json:text_col(&r,"monitors_json")?,last_ip:text_col(&r,"last_ip")?,last_seen:text_col(&r,"last_seen")?})}
 async fn snapshot_tx(tx:&mut Transaction<'_,Any>)->Result<Snapshot,String>{
     let mut users=Vec::new();
-    let rows=sqlx::query("SELECT id,username,password_hash,role,created_at FROM users ORDER BY id").fetch_all(&mut **tx).await.map_err(failure("用户快照读取失败"))?;
+    let rows=sqlx::query("SELECT id,username,password_hash,role,created_at,auth_epoch FROM users ORDER BY id").fetch_all(&mut **tx).await.map_err(failure("用户快照读取失败"))?;
     for row in rows{let hash=text_col(&row,"password_hash").map_err(failure("账户哈希数据格式错误"))?;users.push((user_row(row).map_err(failure("账户快照格式错误"))?,hash))}
     let mut devices=sqlx::query(&format!("{DEVICE_COLUMNS} ORDER BY device_id")).fetch_all(&mut **tx).await.map_err(failure("设备快照读取失败"))?.into_iter().map(device_row).collect::<Result<Vec<_>,_>>().map_err(failure("设备快照格式错误"))?;
     // Compare one deterministic Rust ordering even when database collations differ.
@@ -251,6 +271,7 @@ mod tests{
         let dev=DeviceRecord{device_id:"test-device".into(),owner_id:Some(owner.id),name:"中文设备".into(),remark:"备注".into(),os:"Windows".into(),access_password:"not persisted".into(),monitors_json:"[]".into(),last_ip:"127.0.0.1".into(),last_seen:Utc::now().to_rfc3339()};
         db.upsert_device(&dev).await.unwrap();
         let other=db.create_user("other","hash2","user").await.unwrap();
+        assert!(db.account_current(other.id,"other","user",0).await.unwrap());db.account_policy(other.id,0,-1,None).await.unwrap();assert!(!db.account_current(other.id,"other","user",0).await.unwrap());
         let mut forged=dev.clone();forged.owner_id=Some(other.id);assert!(db.upsert_device(&forged).await.is_err());
         assert_eq!(db.get_device(&dev.device_id).await.unwrap().unwrap().owner_id,Some(owner.id));
         assert_eq!(db.list_devices(Some(owner.id)).await.unwrap().len(),1);
@@ -262,6 +283,7 @@ mod tests{
         let target=Database::open(":memory:").await.unwrap();let plan=src.migration_plan(&target).await.unwrap();assert_eq!((plan.users,plan.devices),(2,2));
         let report=src.migrate_to(&target).await.unwrap();assert!(report.verified);
         assert_eq!(target.find_user_by_username("owner").await.unwrap().unwrap().password_hash,"test-hash");
+        assert_eq!(target.find_user_by_username("other").await.unwrap().unwrap().auth_epoch,-1);
         assert_eq!(target.get_device(&dev.device_id).await.unwrap().unwrap().owner_id,Some(owner.id));
         assert_eq!(target.get_device("legacy").await.unwrap().unwrap().owner_id,None);
         assert!(src.migrate_to(&target).await.is_err());assert_eq!(src.list_users().await.unwrap().len(),2);

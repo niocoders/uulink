@@ -25,9 +25,19 @@
     </section>
     <section v-else-if="tab === 'users'" class="card detail">
       <div class="section-head"><h3>用户与角色</h3><input v-model="userQuery" class="input search" aria-label="搜索用户" placeholder="搜索账号或角色"/></div>
-      <div class="table-wrap"><table><thead><tr><th>ID</th><th>账号</th><th>权限角色</th><th>创建日期</th></tr></thead><tbody>
-      <tr v-for="u in filteredUsers" :key="u.id"><td>{{u.id}}</td><td>{{u.username}}</td><td><span :class="['badge',u.role === 'admin' ? 'badge-online' : 'badge-offline']">{{u.role === 'admin' ? '全局管理员' : '普通用户'}}</span></td><td>{{formatDate(u.created_at)}}</td></tr>
-      <tr v-if="!filteredUsers.length"><td colspan="4" class="muted">{{loaded?'没有符合条件的用户':'尚未加载数据'}}</td></tr></tbody></table></div>
+      <form class="cfg-grid" @submit.prevent="createAccount" autocomplete="off" style="margin:12px 0">
+        <label>新用户账号<input class="input" v-model="newUsername" autocomplete="off" required maxlength="64" placeholder="3–64 位"/></label>
+        <label>初始密码<input class="input" v-model="newPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="128"/></label>
+        <button class="btn btn-primary" type="submit" :disabled="userBusy">创建普通账号</button>
+      </form>
+      <p class="muted">管理员账号受保护。普通账户停用、启用、重置密码会使旧登录失效；设备需先离线。</p>
+      <p v-if="userError" class="notice error">{{ userError }}</p>
+      <form v-if="resetTarget" @submit.prevent="resetAccountPassword" class="cfg-grid" style="margin:12px 0">
+        <label>重置 {{resetTarget.username}} 的密码<input class="input" type="password" autocomplete="new-password" v-model="resetPassword" required minlength="12" maxlength="128"/></label>
+        <div><button class="btn btn-primary" type="submit" :disabled="userBusy">确认重置</button> <button class="btn" type="button" @click="resetTarget=null; resetPassword=''">取消</button></div></form>
+      <div class="table-wrap"><table><thead><tr><th>ID</th><th>账号</th><th>权限角色</th><th>状态</th><th>创建日期</th><th>操作</th></tr></thead><tbody>
+      <tr v-for="u in filteredUsers" :key="u.id"><td>{{u.id}}</td><td>{{u.username}}</td><td><span :class="['badge',u.role === 'admin' ? 'badge-online' : 'badge-offline']">{{u.role === 'admin' ? '全局管理员' : '普通用户'}}</span></td><td><span :class="['badge',u.auth_epoch<0?'badge-offline':'badge-online']">{{u.auth_epoch<0?'停用':'启用'}}</span></td><td>{{formatDate(u.created_at)}}</td><td><template v-if="u.role==='user'"><button class="btn btn-sm" :disabled="userBusy" @click="changeAccount(u,u.auth_epoch<0?'enable':'disable')">{{u.auth_epoch<0?'启用':'停用'}}</button> <button class="btn btn-sm" :disabled="userBusy" @click="resetTarget=u; resetPassword=''">重置密码</button></template><span v-else class="muted">受保护</span></td></tr>
+      <tr v-if="!filteredUsers.length"><td colspan="6" class="muted">{{loaded?'没有符合条件的用户':'尚未加载数据'}}</td></tr></tbody></table></div>
       <p class="muted">账号管理权限包括全局查看；创建、禁用、重置密码、角色变更和审计待通过独立安全接口实现。</p>
     </section>
     <section v-else-if="tab === 'settings'" class="card detail">
@@ -106,7 +116,19 @@ async function startDbMigration(){if(!dbPlan.value||dbBusy.value)return;if(!wind
 watch(tab,value=>{if(dbTimer)window.clearInterval(dbTimer);if(value==='database'){void loadDbStatus();dbTimer=window.setInterval(loadDbStatus,3000)}});
 onUnmounted(()=>{if(dbTimer)window.clearInterval(dbTimer)});
 const allDevices=ref<DeviceItem[]>([]);
-const allUsers=ref<{id:number;username:string;role:string;created_at:string}[]>([]);
+type ManagedUser={id:number;username:string;role:string;created_at:string;auth_epoch:number};
+const allUsers=ref<ManagedUser[]>([]);
+const newUsername=ref(''),newPassword=ref(''),resetPassword=ref(''),resetTarget=ref<ManagedUser|null>(null),userBusy=ref(false),userError=ref('');
+async function createAccount(){if(userBusy.value)return;userBusy.value=true;userError.value='';try{await apiRequest('/api/admin/users',{method:'POST',body:JSON.stringify({username:newUsername.value,password:newPassword.value})});newUsername.value='';newPassword.value='';emit('toast','普通用户已创建');await loadAll()}catch(e:any){userError.value=e.message||'创建账号失败'}finally{userBusy.value=false;newPassword.value=''}}
+async function changeAccount(u:ManagedUser,action:'enable'|'disable'){
+  if(userBusy.value)return;const label=action==='enable'?'启用':'停用';if(!window.confirm(label+'账号 '+u.username+'？旧登录将失效。'))return;
+  await submitAccountPolicy(u,action);
+}
+async function submitAccountPolicy(u:ManagedUser,action:string,password?:string){
+  userBusy.value=true;userError.value='';try{await apiRequest('/api/admin/users/'+u.id+'/policy',{method:'POST',body:JSON.stringify({action,password})});emit('toast','用户管理操作已完成');resetTarget.value=null;await loadAll()}catch(e:any){userError.value=e.message||'账号操作失败'}finally{userBusy.value=false;resetPassword.value=''}
+}
+async function resetAccountPassword(){if(!resetTarget.value||userBusy.value||!window.confirm('重置该普通用户密码，并使旧登录失效？'))return;await submitAccountPolicy(resetTarget.value,'reset_password',resetPassword.value)}
+
 const filteredDevices=computed(()=>allDevices.value.filter(d=>[d.device_id,d.name,d.remark,d.os].join(' ').toLowerCase().includes(query.value.trim().toLowerCase())));
 const filteredUsers=computed(()=>allUsers.value.filter(u=>[u.username,u.role].join(' ').toLowerCase().includes(userQuery.value.trim().toLowerCase())));
 const uptime=computed(()=>{const t=overview.uptime_secs;return t>=86400?Math.floor(t/86400)+'天':Math.floor(t/3600)+'小时 '+Math.floor(t%3600/60)+'分'});

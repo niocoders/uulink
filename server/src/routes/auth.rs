@@ -27,7 +27,7 @@ pub async fn login(
             )
         })?;
 
-    if !verify_password(&req.password, &user.password_hash) {
+    if user.auth_epoch<0 || !verify_password(&req.password, &user.password_hash) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "用户名或密码错误" })),
@@ -40,7 +40,7 @@ pub async fn login(
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"账户安全升级失败，请稍后重试"}))))?;
     }
     let secret = state.config.read().await.jwt_secret.clone();
-    let token = issue_token(user.id, &user.username, &user.role, &secret).map_err(|e| {
+    let token = issue_token(user.id, &user.username, &user.role, &secret,user.auth_epoch).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
 
@@ -79,7 +79,7 @@ pub async fn register(
     let user = db.create_user(username, &pwd_hash, "user").await.map_err(|e| {
         (StatusCode::BAD_REQUEST, Json(json!({ "error": e })))
     })?;
-    let token = issue_token(user.id, &user.username, &user.role, &cfg.jwt_secret).map_err(|e| {
+    let token = issue_token(user.id, &user.username, &user.role, &cfg.jwt_secret,user.auth_epoch).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
 

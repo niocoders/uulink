@@ -190,7 +190,7 @@ pub async fn complete(
         )
     })?;
 
-    let token = issue_token(admin_user.id, &admin_user.username, &admin_user.role, &cfg.jwt_secret)
+    let token = issue_token(admin_user.id, &admin_user.username, &admin_user.role, &cfg.jwt_secret,admin_user.auth_epoch)
         .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,

@@ -47,3 +47,9 @@ jobs:
           UULINK_TEST_POSTGRES_DSN: 'postgres://uulink_ci:isolated_ci_test_password@127.0.0.1:5432/uulink_test?sslmode=disable'
           UULINK_TEST_MYSQL_DSN: 'mysql://uulink_ci:isolated_ci_test_password@127.0.0.1:3306/uulink_test?ssl-mode=DISABLED'
         run: cargo test --locked -- --test-threads=1
+
+      - name: Exercise HTTP account lifecycle and persisted revocation
+        working-directory: server
+        run: |
+          cargo build --locked
+          python3 ../scripts/test_admin_accounts.py target/debug/uulink-server

@@ -1,7 +1,7 @@
-use crate::auth::AdminUser;
+use crate::auth::{AdminUser,hash_password};
 use crate::config::{save_config, IceServerConfig};
 use crate::state::{AppState, MonitorInfo};
-use axum::{extract::State, http::StatusCode, Json};
+use axum::{extract::{State,Path}, http::StatusCode, Json};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
@@ -142,4 +142,46 @@ pub async fn list_all_devices(
         })
         .collect();
     Ok(Json(json!({ "devices": devices })))
+}
+
+type AccountError=(StatusCode,Json<serde_json::Value>);
+fn account_error(code:StatusCode,msg:&str)->AccountError{(code,Json(json!({"error":msg})))}
+fn valid_password(password:&str)->bool{(12..=128).contains(&password.chars().count())}
+#[derive(Deserialize)]pub struct CreateUserReq{pub username:String,pub password:String}
+pub async fn create_user(State(state):State<AppState>,AdminUser(_):AdminUser,Json(req):Json<CreateUserReq>)->Result<Json<serde_json::Value>,AccountError>{
+    let username=req.username.trim().to_owned();
+    if !(3..=64).contains(&username.chars().count())||username.chars().any(|c|c.is_control()||c.is_whitespace())||!valid_password(&req.password){
+        return Err(account_error(StatusCode::BAD_REQUEST,"用户名 3–64 位且不含空白；密码 12–128 位"))
+    }
+    let _gate=state.update_gate.lock().await;
+    if super::update::pending(){return Err(account_error(StatusCode::CONFLICT,"系统正在维护"))}
+    let db=state.require_db().await.map_err(|e|account_error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
+    let hash=tokio::task::spawn_blocking(move||hash_password(&req.password)).await.map_err(|_|account_error(StatusCode::INTERNAL_SERVER_ERROR,"生成密码哈希失败"))?;
+    let user=db.create_user(&username,&hash,"user").await.map_err(|e|account_error(StatusCode::CONFLICT,&e))?;
+    Ok(Json(json!({"user":user})))
+}
+#[derive(Deserialize)]pub struct AccountPolicyReq{pub action:String,#[serde(default)]pub password:Option<String>}
+pub async fn account_policy(State(state):State<AppState>,AdminUser(_):AdminUser,Path(id):Path<i64>,Json(req):Json<AccountPolicyReq>)->Result<Json<serde_json::Value>,AccountError>{
+    let _gate=state.update_gate.lock().await;
+    if super::update::pending(){return Err(account_error(StatusCode::CONFLICT,"系统正在维护"))}
+    let db=state.require_db().await.map_err(|e|account_error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
+    let user=db.list_users().await.map_err(|e|account_error(StatusCode::INTERNAL_SERVER_ERROR,&e))?.into_iter().find(|u|u.id==id).ok_or_else(||account_error(StatusCode::NOT_FOUND,"账号不存在"))?;
+    if user.role!="user"{return Err(account_error(StatusCode::FORBIDDEN,"保护管理员账号；此界面仅管理普通用户"))}
+    let devices=db.list_devices(Some(id)).await.map_err(|e|account_error(StatusCode::INTERNAL_SERVER_ERROR,&e))?;
+    if devices.iter().any(|d|state.hosts.contains_key(&d.device_id))||!state.rdp_streams.is_empty(){
+        return Err(account_error(StatusCode::CONFLICT,"请先让该账号设备离线并结束 RDP 会话，以免中断正在使用的远程桌面"))
+    }
+    let magnitude=user.auth_epoch.checked_abs().and_then(|n|n.checked_add(1)).ok_or_else(||account_error(StatusCode::CONFLICT,"账号授权版本超限"))?;
+    let (next,hash)=match req.action.as_str(){
+        "disable" if user.auth_epoch>=0=>(-magnitude,None),
+        "enable" if user.auth_epoch<0=>(magnitude,None),
+        "reset_password"=>{
+            let password=req.password.filter(|p|valid_password(p)).ok_or_else(||account_error(StatusCode::BAD_REQUEST,"新密码需 12–128 位"))?;
+            let hash=tokio::task::spawn_blocking(move||hash_password(&password)).await.map_err(|_|account_error(StatusCode::INTERNAL_SERVER_ERROR,"生成密码哈希失败"))?;
+            (if user.auth_epoch<0{-magnitude}else{magnitude},Some(hash))
+        }
+        _=>return Err(account_error(StatusCode::BAD_REQUEST,"未知操作或账号已处于该状态"))
+    };
+    db.account_policy(id,user.auth_epoch,next,hash.as_deref()).await.map_err(|e|account_error(StatusCode::CONFLICT,&e))?;
+    Ok(Json(json!({"ok":true,"disabled":next<0,"sessions_revoked":true})))
 }

@@ -1,11 +1,11 @@
-use crate::auth::{can_control_device, decode_token};
+use crate::auth::{can_control_device, AuthUser, claims_current};
 use crate::state::AppState;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{header, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -34,7 +34,7 @@ fn default_rdp_port() -> u16 {
 /// 为指定在线 Windows 设备开辟临时 MSTSC (RDP) 透明转发端口（支持账号 Token 免密或设备验证码鉴权）
 pub async fn create_rdp_tunnel(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    AuthUser(claims): AuthUser,
     Path(device_id): Path<String>,
     Json(req): Json<CreateTunnelReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -50,11 +50,7 @@ pub async fn create_rdp_tunnel(
     drop(host_ref);
 
     let dev_rec = match state.require_db().await {Ok(db)=>db.get_device(&device_id).await.ok().flatten(),Err(_)=>None};
-    let secret = state.config.read().await.jwt_secret.clone();
-    let allowed = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
-        .and_then(|token| decode_token(token.trim(), &secret).ok())
-        .is_some_and(|claims| can_control_device(&claims, dev_rec.as_ref()));
+    let allowed = claims_current(&state,&claims).await && can_control_device(&claims,dev_rec.as_ref());
     if !allowed {
         return Err((
             StatusCode::FORBIDDEN,
@@ -102,6 +98,8 @@ pub async fn create_rdp_tunnel(
             let Ok(Ok((mut tcp_stream, _peer))) = accept_res else {
                 break;
             };
+            let _gate = state_clone.update_gate.lock().await;
+            if !claims_current(&state_clone,&claims).await || super::update::pending(){break;}
             let conn_id = Uuid::new_v4().to_string();
             let (to_tcp_tx, mut to_tcp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
             let (from_tcp_tx, from_tcp_rx) = mpsc::unbounded_channel::<Vec<u8>>();

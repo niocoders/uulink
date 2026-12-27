@@ -148,6 +148,7 @@ pub async fn remove(
     AuthUser(claims): AuthUser,
     Path(device_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _gate=state.update_gate.lock().await;
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;

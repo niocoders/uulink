@@ -1,4 +1,4 @@
-use crate::auth::{can_control_device, decode_token};
+use crate::auth::{can_control_device, authenticate_token};
 use crate::db::DeviceRecord;
 use crate::state::{AppState, MonitorInfo, OnlineHost};
 use axum::{
@@ -68,11 +68,16 @@ async fn handle_host_socket(
         q.os.trim().to_string()
     };
 
-    let secret = state.config.read().await.jwt_secret.clone();
-    let Ok(claims) = decode_token(q.token.trim(), &secret) else {
+    let gate=state.update_gate.lock().await;
+    if super::update::pending(){return;}
+    let Ok(claims) = authenticate_token(&state,q.token.trim()).await else {
         let _ = ws_tx.send(Message::Text(json!({"type":"error","message":"请登录后登记设备"}).to_string())).await;
         return;
     };
+    if state.hosts.contains_key(&device_id){
+        let _=ws_tx.send(Message::Text(json!({"type":"error","message":"设备已有在线连接，请等待旧连接关闭后重试"}).to_string())).await;
+        return;
+    }
     let Ok(db) = state.require_db().await else {
         return;
     };
@@ -107,6 +112,7 @@ async fn handle_host_socket(
         },
     );
 
+    drop(gate);
     let send_task = tokio::spawn(async move {
         while let Some(msg) = rx.recv().await {
             if ws_tx.send(msg).await.is_err() {
@@ -226,8 +232,7 @@ async fn handle_control_socket(
 
     // Fail closed when the database or account is unavailable.
     let dev_rec = match state.require_db().await {Ok(db)=>db.get_device(&device_id).await.ok().flatten(),Err(_)=>None};
-    let secret = state.config.read().await.jwt_secret.clone();
-    let allowed = decode_token(q.token.trim(), &secret).ok()
+    let allowed = authenticate_token(&state,q.token.trim()).await.ok()
         .is_some_and(|claims| can_control_device(&claims, dev_rec.as_ref()));
     if !allowed {
         let _ = ws_tx
