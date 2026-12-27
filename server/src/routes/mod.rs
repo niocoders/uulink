@@ -29,6 +29,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/devices", get(devices::list))
         .route("/api/devices/register", post(devices::register))
         .route("/api/devices/verify", post(devices::verify))
+        .route("/api/devices/:device_id/control-ticket",post(relay::issue_control_ticket))
         .route("/api/devices/:device_id", patch(devices::update))
         .route("/api/devices/:device_id", delete(devices::remove))
         // Windows MSTSC (RDP 3389) 穿透隧道与 .rdp 文件下载

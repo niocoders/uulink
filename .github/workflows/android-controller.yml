@@ -28,7 +28,15 @@ jobs:
           test -d "$ANDROID_HOME/build-tools/35.0.0"
       - name: Build and lint test APK
         working-directory: android-controller
-        run: gradle --no-daemon :app:assembleDebug :app:lintDebug
+        run: |
+          set -o pipefail
+          for attempt in 1 2 3; do
+            if gradle --no-daemon :app:assembleDebug :app:lintDebug 2>&1 | tee /tmp/uulink-gradle.log; then exit 0; fi
+            # Retry only transient Maven/Gradle repository throttling, not compiler or lint errors.
+            if ! grep -Eq '429.*Too Many Requests|Received status code 429' /tmp/uulink-gradle.log || [[ "$attempt" == 3 ]]; then exit 1; fi
+            sleep "$((attempt * 20))"
+          done
+          exit 1
       - uses: actions/upload-artifact@v4
         with:
           name: uulink-android-controller-debug

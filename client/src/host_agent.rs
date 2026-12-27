@@ -2,7 +2,8 @@ use crate::capture::{capture_jpeg, list_monitors};
 use crate::realtime_queue::{Delivery,QueueSender};
 use crate::stream_policy::StreamPolicy;
 use crate::files::{list_dir, read_file_b64, write_file_b64};
-use crate::input::{handle_key, handle_key_combo, handle_mouse_button, handle_mouse_move, handle_mouse_wheel};
+use crate::input::{InputWorker,InputCommand,canonical_key,valid_key,valid_button};
+use crate::input_state::InputState;
 use crate::p2p::P2pManager;
 use crate::privacy::set_privacy_curtain;
 use crate::rdp::bridge_rdp_stream;
@@ -92,7 +93,7 @@ pub async fn run_host_agent(
         // WebRTC UDP P2P 打洞管理器（打洞成功直传视频帧与键鼠，0 服务器带宽消耗）
         let p2p = P2pManager::new();
         let (p2p_sig_tx, mut p2p_sig_rx) = mpsc::unbounded_channel::<String>();
-        let (p2p_ctrl_tx, mut p2p_ctrl_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let (p2p_ctrl_tx, mut p2p_ctrl_rx) = mpsc::channel::<(String,String)>(32);
 
         let out_tx_sig = out_tx.clone();
         let sig_fwd_task = tokio::spawn(async move {
@@ -198,6 +199,8 @@ pub async fn run_host_agent(
             }
         });
 
+        let mut inputs=InputState::default();
+        let input_worker=InputWorker::start();
         // 接收并执行来自控制端的全部高优先级指令（同时监听 WebSocket 信令与 P2P UDP ctrl 通道）
         while !stop_flag.load(Ordering::Relaxed) {
             let incoming_txt: Option<(String, String)> = tokio::select! {
@@ -226,8 +229,9 @@ pub async fn run_host_agent(
                             .to_string()
                     };
 
-                    // Direct peer data channel is for realtime input only, not server policy or lifecycle.
-                    if !forced_vid.is_empty() && !matches!(mtype,"mouse_move"|"mouse_down"|"mouse_up"|"mouse_wheel"|"key_down"|"key_up"|"key_combo"){continue;}
+                    // Only free pointer motion may use the lossy direct queue. Ordered key/button events use WS.
+                    if !forced_vid.is_empty()&&mtype!="mouse_move"{continue;}
+                    if !viewer_id.is_empty()&&!matches!(mtype,"viewer_joined"|"viewer_left")&&!inputs.active(&viewer_id){continue;}
                     match mtype {
                         "error" if forced_vid.is_empty() && viewer_id.is_empty() => {
                             stop_flag.store(true, Ordering::Relaxed);
@@ -261,21 +265,17 @@ pub async fn run_host_agent(
                             if !connected.swap(true,Ordering::Relaxed){tray_status(&app,"UULink · 已连接，等待所属账号远控");}
                         }
                         "viewer_joined" | "viewer_left" => {
-                            let cnt = val
-                                .get("viewer_count")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as usize;
-                            let previous=viewer_count.swap(cnt, Ordering::Relaxed);
+                            if mtype=="viewer_joined"{inputs.join(&viewer_id);p2p.authorize(&viewer_id);}
+                            else{
+                                let release=inputs.leave(&viewer_id);
+                                viewer_count.store(inputs.count(),Ordering::Relaxed);
+                                let _=tokio::join!(input_worker.send(InputCommand::Release(release)),p2p.revoke(&viewer_id));
+                            }
+                            let cnt=inputs.count();
+                            let previous=viewer_count.swap(cnt,Ordering::Relaxed);
                             connected.store(true,Ordering::Relaxed);
                             tray_status(&app,&if cnt>0{format!("UULink · 正在被控（{cnt} 个会话），可暂停")}else{"UULink · 已连接，等待远控".into()});
                             if previous==0&&cnt>0{if let Some(window)=app.get_webview_window("main"){let _=window.show();let _=window.set_focus();}}
-                            if mtype == "viewer_left" && !viewer_id.is_empty() {
-                                let p2p_c = p2p.clone();
-                                let vid_c = viewer_id.clone();
-                                tokio::spawn(async move {
-                                    p2p_c.remove_peer(&vid_c).await;
-                                });
-                            }
                             if cnt == 0 && privacy_state.load(Ordering::Relaxed) {
                                 let _ = set_privacy_curtain(&app, false);
                                 privacy_state.store(false, Ordering::Relaxed);
@@ -304,7 +304,8 @@ pub async fn run_host_agent(
                                 let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                 let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                 let m = val.get("monitor").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                let _ = tokio::task::spawn_blocking(move || handle_mouse_move(x, y, m)).await;
+                                let command=InputCommand::Move{nx:x,ny:y,monitor:m};
+                                if !forced_vid.is_empty(){input_worker.free_move(command);}else{let _=input_worker.send(command).await;}
                             }
                             "mouse_down" | "mouse_up" => {
                                 let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -315,24 +316,23 @@ pub async fn run_host_agent(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("left")
                                     .to_string();
-                                let down = mtype == "mouse_down";
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    handle_mouse_button(x, y, m, &btn, down);
-                                }).await;
+                                let down=mtype=="mouse_down";
+                                if valid_button(&btn)&&inputs.button(&viewer_id,&btn,down){
+                                    let _=input_worker.send(InputCommand::Button{nx:x,ny:y,monitor:m,button:btn,down}).await;
+                                }
                             }
                             "mouse_wheel" => {
                                 let dx = val.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                                 let dy = val.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                                let _ = tokio::task::spawn_blocking(move || handle_mouse_wheel(dx, dy)).await;
+                                let _=input_worker.send(InputCommand::Wheel{dx,dy}).await;
                             }
                             "key_down" | "key_up" => {
                                 let key = val
                                     .get("key")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let down = mtype == "key_down";
-                                let _ = tokio::task::spawn_blocking(move || handle_key(&key, down)).await;
+                                    .unwrap_or("");
+                                let key=canonical_key(key);let down=mtype=="key_down";
+                                if valid_key(&key)&&inputs.key(&viewer_id,&key,down){let _=input_worker.send(InputCommand::Key{key,down}).await;}
                             }
                             "key_combo" => {
                                 let keys: Vec<String> = val
@@ -344,7 +344,9 @@ pub async fn run_host_agent(
                                             .collect()
                                     })
                                     .unwrap_or_default();
-                                let _ = tokio::task::spawn_blocking(move || handle_key_combo(&keys)).await;
+                                let mut unique=std::collections::HashSet::new();
+                                let keys:Vec<_>=keys.into_iter().take(8).map(|k|canonical_key(&k)).filter(|k|valid_key(k)&&!inputs.key_held(k)&&unique.insert(k.clone())).collect();
+                                let _=input_worker.send(InputCommand::Combo(keys)).await;
                             }
                             "privacy_screen" => {
                                 // A WebView overlay is not a true privacy display and must not obscure the local user.
@@ -480,11 +482,11 @@ pub async fn run_host_agent(
             }
         }
 
-        sig_fwd_task.abort();
-        send_task.abort();
-        stream_task.abort();
-        hb_task.abort();
-        p2p.close_all().await;
+        active_viewers.store(0,Ordering::Relaxed);
+        stream_task.abort();sig_fwd_task.abort();send_task.abort();hb_task.abort();
+        let release=inputs.drain();
+        let _=tokio::join!(input_worker.send(InputCommand::Release(release)),p2p.close_all());
+        input_worker.shutdown().await;
         if privacy_state.swap(false, Ordering::Relaxed) { let _ = set_privacy_curtain(&app, false); }
         active_viewers.store(0, Ordering::Relaxed);
         connected.store(false,Ordering::Relaxed);

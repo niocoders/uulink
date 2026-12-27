@@ -1,4 +1,4 @@
-use crate::auth::{can_control_device, authenticate_token};
+use crate::auth::{can_control_device, authenticate_token, claims_current, AuthUser};
 use crate::db::DeviceRecord;
 use crate::state::{AppState, MonitorInfo, OnlineHost, ws_queue};
 use crate::realtime_queue::Delivery;
@@ -9,7 +9,8 @@ use axum::{
         Path, Query, State,
     },
     response::IntoResponse,
-    http::{HeaderMap,header},
+    Json,
+    http::{HeaderMap,header,StatusCode},
 };
 use chrono::Utc;
 use dashmap::DashMap;
@@ -33,6 +34,8 @@ pub struct HostQuery {
 
 #[derive(Deserialize)]
 pub struct ControlQuery {
+    #[serde(default)]
+    pub ticket:String,
     #[serde(default)]
     pub token: String,
     #[serde(default)]
@@ -203,6 +206,18 @@ async fn handle_host_socket(
     send_task.abort();
 }
 
+pub async fn issue_control_ticket(State(state):State<AppState>,AuthUser(claims):AuthUser,Path(device_id):Path<String>)->Result<impl IntoResponse,(StatusCode,Json<Value>)>{
+    let error=|code,msg:&str|(code,Json(json!({"error":msg})));
+    let _gate=state.update_gate.lock().await;
+    if super::update::pending(){return Err(error(StatusCode::CONFLICT,"服务端正在维护"))}
+    let db=state.require_db().await.map_err(|e|error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
+    let device=db.get_device(&device_id).await.map_err(|e|error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
+    if !can_control_device(&claims,device.as_ref())||!claims_current(&state,&claims).await{return Err(error(StatusCode::FORBIDDEN,"仅设备所属账号可申请远控连接"))}
+    if !state.hosts.contains_key(&device_id){return Err(error(StatusCode::NOT_FOUND,"设备不在线"))}
+    let ticket=state.tickets.issue(&device_id,claims).map_err(|e|error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
+    Ok(([(header::CACHE_CONTROL,"no-store")],Json(json!({"ticket":ticket,"expires_in_secs":crate::tickets::TTL_SECONDS}))))
+}
+
 pub async fn ws_control(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -218,7 +233,6 @@ async fn handle_control_socket(
     device_id: String,
     q: ControlQuery,
 ) {
-    let conn_id = Uuid::new_v4().to_string();
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let gate=state.update_gate.lock().await;
@@ -243,8 +257,8 @@ async fn handle_control_socket(
 
     // Fail closed when the database or account is unavailable.
     let dev_rec = match state.require_db().await {Ok(db)=>db.get_device(&device_id).await.ok().flatten(),Err(_)=>None};
-    let allowed = authenticate_token(&state,q.token.trim()).await.ok()
-        .is_some_and(|claims| can_control_device(&claims, dev_rec.as_ref()));
+    let claims=if !q.ticket.is_empty(){state.tickets.consume(&q.ticket,&device_id)}else if std::env::var("UULINK_ALLOW_LEGACY_WS_TOKEN").as_deref()==Ok("1"){authenticate_token(&state,q.token.trim()).await.ok()}else{None};
+    let allowed=if let Some(ref claims)=claims{claims_current(&state,claims).await && can_control_device(claims,dev_rec.as_ref())}else{false};
     if !allowed {
         let _ = ws_tx
             .send(Message::Text(

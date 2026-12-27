@@ -1,5 +1,5 @@
 """Isolated synthetic HTTP/WebSocket policy integration; no actual remote computer."""
-import base64, json, os, pathlib, socket, struct, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import base64, json, os, pathlib, socket, struct, subprocess, sys, tempfile, time, urllib.parse, urllib.request, urllib.error
 
 binary=pathlib.Path(sys.argv[1]).resolve()
 
@@ -49,12 +49,17 @@ with tempfile.TemporaryDirectory() as tmp:
     with socket.socket() as listener:
         listener.bind(("127.0.0.1",0));port=listener.getsockname()[1]
     env=dict(os.environ,UULINK_CONFIG=str(root/"data"/"config.toml"),UULINK_BIND=f"127.0.0.1:{port}")
-    def request(path,body=None,token=None,method=None):
+    def request(path,body=None,token=None,method=None,expected=200):
         req=urllib.request.Request(f"http://127.0.0.1:{port}"+path,
           data=None if body is None else json.dumps(body).encode(),method=method,
           headers={"Content-Type":"application/json",**({"Authorization":"Bearer "+token} if token else {})})
-        with urllib.request.urlopen(req,timeout=5) as res:return json.load(res)
+        try:
+            with urllib.request.urlopen(req,timeout=5) as res:status,data=res.status,json.load(res)
+        except urllib.error.HTTPError as error:status,data=error.code,json.load(error)
+        assert status==expected,(path,status,expected)
+        return data
     proc=subprocess.Popen([binary],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    env.pop("UULINK_ALLOW_LEGACY_WS_TOKEN",None)
     host=viewer=None
     try:
         for _ in range(100):
@@ -73,9 +78,19 @@ with tempfile.TemporaryDirectory() as tmp:
         query=urllib.parse.urlencode({"token":token})
         host=Ws(port,"/ws/host/ci-device",token)
         p=host.recv();assert p["type"]=="stream_policy" and p["policy"]==result
-        viewer=Ws(port,"/ws/control/ci-device?"+query)
+        request("/api/devices/ci-device/control-ticket",{},admin,expected=403)
+        request("/api/devices/ci-device/control-ticket",{},expected=401)
+        ticket=request("/api/devices/ci-device/control-ticket",{},token)["ticket"]
+        control_path="/ws/control/ci-device?"+urllib.parse.urlencode({"ticket":ticket})
+        viewer=Ws(port,control_path)
         ready=viewer.recv();assert ready["type"]=="session_ready" and ready["stream_policy"]==result
         assert host.recv()["type"]=="viewer_joined"
+        replay=Ws(port,control_path)
+        try:assert replay.recv()["type"]=="error"
+        finally:replay.close()
+        legacy=Ws(port,"/ws/control/ci-device?"+query)
+        try:assert legacy.recv()["type"]=="error"
+        finally:legacy.close()
         # A controller must not masquerade as the server, nor bypass the configured cap.
         viewer.send({"type":"stream_policy","policy":{"max_fps":120}})
         viewer.send({"type":"viewer_left","viewer_count":0})
@@ -89,4 +104,4 @@ with tempfile.TemporaryDirectory() as tmp:
         if viewer:viewer.close()
         if host:host.close()
         proc.terminate();proc.wait(timeout=10)
-print("stream policy propagation, normalization, live update and spoof rejection passed")
+print("one-use WS ticket, owner-only issuance, replay/legacy refusal, stream policy propagation and spoof rejection passed")

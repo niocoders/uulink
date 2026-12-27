@@ -1,13 +1,17 @@
 use crate::capture::list_monitors;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 
-fn map_button(name: &str) -> Button {
+fn map_button(name: &str) -> Option<Button> {
     match name {
-        "right" => Button::Right,
-        "middle" => Button::Middle,
-        _ => Button::Left,
+        "left"=>Some(Button::Left),
+        "right"=>Some(Button::Right),
+        "middle"=>Some(Button::Middle),
+        _=>None,
     }
 }
+pub fn valid_button(name:&str)->bool{map_button(name).is_some()}
+pub fn valid_key(key:&str)->bool{map_key(key).is_some()}
+pub fn canonical_key(key:&str)->String{if key=="Space"{" ".into()}else{key.to_owned()}}
 
 fn map_key(key: &str) -> Option<Key> {
     match key {
@@ -47,75 +51,64 @@ fn map_key(key: &str) -> Option<Key> {
     }
 }
 
-fn to_screen_xy(nx: f64, ny: f64, monitor_idx: usize) -> (i32, i32) {
-    let monitors = list_monitors();
-    if let Some(m) = monitors.get(monitor_idx).or_else(|| monitors.first()) {
-        let px = m.x + ((nx.clamp(0.0, 1.0) * (m.width as f64)).round() as i32);
-        let py = m.y + ((ny.clamp(0.0, 1.0) * (m.height as f64)).round() as i32);
-        (px, py)
-    } else {
-        ((nx * 1920.0) as i32, (ny * 1080.0) as i32)
+use crate::capture::LocalMonitor;
+use crate::input_state::Releases;
+use std::time::{Duration,Instant};
+
+struct MonitorCache{monitors:Vec<LocalMonitor>,updated:Instant}
+impl MonitorCache{
+    fn new()->Self{Self{monitors:list_monitors(),updated:Instant::now()}}
+    fn to_screen_xy(&mut self,nx:f64,ny:f64,monitor_idx:usize)->Option<(i32,i32)>{
+        if !nx.is_finite()||!ny.is_finite(){return None}
+        if self.updated.elapsed()>Duration::from_secs(2)||self.monitors.get(monitor_idx).is_none(){
+            self.monitors=list_monitors();self.updated=Instant::now();
+        }
+        let m=self.monitors.get(monitor_idx)?;
+        if m.width==0||m.height==0{return None}
+        Some((m.x.saturating_add((nx.clamp(0.0,1.0)*m.width.saturating_sub(1) as f64).round() as i32),
+              m.y.saturating_add((ny.clamp(0.0,1.0)*m.height.saturating_sub(1) as f64).round() as i32)))
     }
 }
-
-pub fn handle_mouse_move(nx: f64, ny: f64, monitor_idx: usize) {
-    let (x, y) = to_screen_xy(nx, ny, monitor_idx);
-    if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-        let _ = enigo.move_mouse(x, y, Coordinate::Abs);
-    }
+pub enum InputCommand{
+    Move{nx:f64,ny:f64,monitor:usize},
+    Button{nx:f64,ny:f64,monitor:usize,button:String,down:bool},
+    Wheel{dx:i32,dy:i32},Key{key:String,down:bool},Combo(Vec<String>),Release(Releases),
 }
-
-pub fn handle_mouse_button(nx: f64, ny: f64, monitor_idx: usize, button: &str, down: bool) {
-    let (x, y) = to_screen_xy(nx, ny, monitor_idx);
-    if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-        let _ = enigo.move_mouse(x, y, Coordinate::Abs);
-        let dir = if down {
-            Direction::Press
-        } else {
-            Direction::Release
-        };
-        let _ = enigo.button(map_button(button), dir);
-    }
-}
-
-pub fn handle_mouse_wheel(dx: i32, dy: i32) {
-    if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-        if dy != 0 {
-            let steps = (dy / 40).clamp(-10, 10);
-            if steps != 0 {
-                let _ = enigo.scroll(steps, Axis::Vertical);
+pub struct InputWorker{sender:tokio::sync::mpsc::Sender<InputCommand>,thread:std::thread::JoinHandle<()>}
+impl InputWorker{
+    pub fn start()->Self{
+        let(sender,mut receiver)=tokio::sync::mpsc::channel(64);
+        // Keep one OS input context on its own thread. Enigo releases held keys on Drop;
+        // recreating it per key would prematurely release modifiers and break drag/hold.
+        let thread=std::thread::spawn(move||{
+            let mut engine:Option<Enigo>=None;let mut monitors=MonitorCache::new();
+            while let Some(command)=receiver.blocking_recv(){
+                if engine.is_none(){engine=Enigo::new(&Settings::default()).ok();}
+                let Some(e)=engine.as_mut()else{continue};
+                match command{
+                    InputCommand::Move{nx,ny,monitor}=>{if let Some((x,y))=monitors.to_screen_xy(nx,ny,monitor){let _=e.move_mouse(x,y,Coordinate::Abs);}},
+                    InputCommand::Button{nx,ny,monitor,button,down}=>{
+                        if let Some(b)=map_button(&button){
+                            if let Some((x,y))=monitors.to_screen_xy(nx,ny,monitor){let _=e.move_mouse(x,y,Coordinate::Abs);}
+                            else if down{continue}
+                            let _=e.button(b,if down{Direction::Press}else{Direction::Release});
+                        }
+                    },
+                    InputCommand::Wheel{dx,dy}=>{if dy!=0{let steps=(dy/40).clamp(-10,10);if steps!=0{let _=e.scroll(steps,Axis::Vertical);}}if dx!=0{let steps=(dx/40).clamp(-10,10);if steps!=0{let _=e.scroll(steps,Axis::Horizontal);}}},
+                    InputCommand::Key{key,down}=>{if let Some(k)=map_key(&key){let _=e.key(k,if down{Direction::Press}else{Direction::Release});}},
+                    InputCommand::Combo(keys)=>{let mapped:Vec<_>=keys.iter().filter_map(|k|map_key(k)).collect();for k in &mapped{let _=e.key(*k,Direction::Press);}for k in mapped.iter().rev(){let _=e.key(*k,Direction::Release);}},
+                    InputCommand::Release(mut held)=>{
+                        held.keys.sort_by_key(|k|matches!(k.as_str(),"Control"|"Shift"|"Alt"|"Meta"));
+                        for key in held.keys{if let Some(k)=map_key(&key){let _=e.key(k,Direction::Release);}}
+                        for button in held.buttons{if let Some(b)=map_button(&button){let _=e.button(b,Direction::Release);}}
+                    }
+                }
             }
-        }
-        if dx != 0 {
-            let steps = (dx / 40).clamp(-10, 10);
-            if steps != 0 {
-                let _ = enigo.scroll(steps, Axis::Horizontal);
-            }
-        }
+            // Enigo Drop releases any remaining held key on normal context teardown.
+        });
+        Self{sender,thread}
     }
-}
-
-pub fn handle_key(key: &str, down: bool) {
-    if let Some(k) = map_key(key) {
-        if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-            let dir = if down {
-                Direction::Press
-            } else {
-                Direction::Release
-            };
-            let _ = enigo.key(k, dir);
-        }
-    }
-}
-
-pub fn handle_key_combo(keys: &[String]) {
-    if let Ok(mut enigo) = Enigo::new(&Settings::default()) {
-        let mapped: Vec<Key> = keys.iter().filter_map(|k| map_key(k)).collect();
-        for k in &mapped {
-            let _ = enigo.key(*k, Direction::Press);
-        }
-        for k in mapped.iter().rev() {
-            let _ = enigo.key(*k, Direction::Release);
-        }
-    }
+    pub async fn send(&self,command:InputCommand)->Result<(),()>{self.sender.send(command).await.map_err(|_|())}
+    pub fn free_move(&self,command:InputCommand){let _=self.sender.try_send(command);}
+    pub async fn shutdown(self){drop(self.sender);let _=tokio::task::spawn_blocking(move||self.thread.join()).await;}
 }

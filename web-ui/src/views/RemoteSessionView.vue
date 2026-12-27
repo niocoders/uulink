@@ -273,7 +273,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { getToken, getWsBaseUrl, LS_DEFAULT_PRESET } from '../api';
+import { apiRequest, getWsBaseUrl, LS_DEFAULT_PRESET } from '../api';
 
 const props = defineProps<{
   deviceId: string;
@@ -363,17 +363,12 @@ function sendWs(obj: Record<string, unknown>) {
 }
 
 function sendJson(obj: Record<string, unknown>) {
-  const t = String(obj.type || '');
-  // 键鼠与高频控制优先走 P2P UDP DataChannel，其它信令/心跳走 WebSocket
-  const isRealtimeInput =
-    t.startsWith('mouse_') || t.startsWith('key_');
-  if (isRealtimeInput && ctrlDc && ctrlDc.readyState === 'open') {
-    try {
-      ctrlDc.send(JSON.stringify(obj));
-      return;
-    } catch {
-      // fall back to WebSocket
-    }
+  const t=String(obj.type||'');
+  // Ordered keys/clicks/wheel and drag movements share the reliable WS queue.
+  // Only free cursor motion uses direct P2P; never switch a key pair between transports.
+  if(t==='mouse_move' && !activePointer && ctrlDc?.readyState==='open'){
+    if(ctrlDc.bufferedAmount>32*1024)return;
+    try{ctrlDc.send(JSON.stringify(obj));return;}catch{}
   }
   sendWs(obj);
 }
@@ -577,8 +572,10 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 function onKeyUp(e: KeyboardEvent) {
-  if(!pressedKeys.delete(e.code || e.key)) return;
-  sendJson({ type: 'key_up', key: e.key, code: e.code });
+  const pressed=pressedKeys.get(e.code || e.key);
+  if(!pressed)return;
+  pressedKeys.delete(e.code||e.key);
+  sendJson({type:'key_up',...pressed});
 }
 
 function sendCombo(keys: string[]) {
@@ -715,15 +712,16 @@ async function renderFrame(blob: Blob) {
 }
 
 function onVisibilityChange() { if(document.hidden) releaseInputs(); }
-onMounted(() => {
+onMounted(async () => {
   window.addEventListener('blur',releaseInputs);
   document.addEventListener('visibilitychange',onVisibilityChange);
-  const qs = new URLSearchParams();
-  const tok = getToken();
-  if (tok) qs.set('token', tok);
-  if (props.password) qs.set('password', props.password);
-
-  const url = `${getWsBaseUrl()}/ws/control/${encodeURIComponent(props.deviceId)}?${qs.toString()}`;
+  let ticket:string;
+  try{
+    const result=await apiRequest<{ticket:string}>(`/api/devices/${encodeURIComponent(props.deviceId)}/control-ticket`,{method:'POST'});
+    ticket=result.ticket;if(!ticket)throw new Error('连接票据未签发');
+  }catch(e:any){connecting.value=false;statusText.value=e?.message||'无法取得远控连接票据';return;}
+  if(disposed)return;
+  const url=`${getWsBaseUrl()}/ws/control/${encodeURIComponent(props.deviceId)}?ticket=${encodeURIComponent(ticket)}`;
   ws = new WebSocket(url);
   ws.binaryType = 'blob';
 

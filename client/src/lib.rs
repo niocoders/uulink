@@ -1,3 +1,4 @@
+mod input_state;
 #[path = "../../shared/stream_policy.rs"]
 mod stream_policy;
 #[path = "../../shared/realtime_queue.rs"]
