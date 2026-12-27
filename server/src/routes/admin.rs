@@ -13,8 +13,8 @@ pub async fn overview(
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    let users = db.list_users().unwrap_or_default();
-    let devices = db.list_devices(None).unwrap_or_default();
+    let users = db.list_users().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
+    let devices = db.list_devices(None).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
     let online_hosts = state.hosts.len();
     let active_sessions: usize = state.hosts.iter().map(|h| h.viewers.len()).sum();
     let uptime_secs = (Utc::now() - state.started_at).num_seconds().max(0);
@@ -27,7 +27,8 @@ pub async fn overview(
         "total_devices": devices.len(),
         "online_hosts": online_hosts,
         "active_sessions": active_sessions,
-        "db_mode": cfg.db_mode,
+        "db_mode": "sqlite",
+        "configured_db_mode": cfg.db_mode,
         "brand_name": cfg.brand_name
     })))
 }
@@ -42,12 +43,12 @@ pub async fn get_config(
         "public_url": cfg.public_url,
         "db_mode": cfg.db_mode,
         "sqlite_path": cfg.sqlite_path,
-        "external_db_dsn": cfg.external_db_dsn,
+        "external_db_configured": !cfg.external_db_dsn.is_empty(),
         "allow_register": cfg.allow_register,
         "default_fps": cfg.default_fps,
         "default_quality": cfg.default_quality,
         "max_bitrate_mbps": cfg.max_bitrate_mbps,
-        "ice_servers": cfg.ice_servers
+        "ice_servers": cfg.ice_servers.iter().map(|s| json!({"urls":s.urls, "username":s.username, "credential_configured":!s.credential.is_empty()})).collect::<Vec<_>>()
     }))
 }
 
@@ -67,7 +68,8 @@ pub async fn update_config(
     AdminUser(_admin): AdminUser,
     Json(req): Json<UpdateConfigReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    let mut cfg = state.config.write().await;
+    let mut guard = state.config.write().await;
+    let mut cfg = guard.clone();
     if let Some(v) = req.brand_name.filter(|s| !s.trim().is_empty()) {
         cfg.brand_name = v.trim().to_string();
     }
@@ -78,7 +80,7 @@ pub async fn update_config(
         cfg.allow_register = v;
     }
     if let Some(v) = req.default_fps {
-        cfg.default_fps = v.clamp(15, 144);
+        cfg.default_fps = v.clamp(15, 120);
     }
     if let Some(v) = req.default_quality {
         cfg.default_quality = v.clamp(30, 100);
@@ -92,6 +94,7 @@ pub async fn update_config(
     save_config(&state.config_path, &cfg).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
+    *guard = cfg;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -115,7 +118,7 @@ pub async fn list_all_devices(
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    let list = db.list_devices(None).unwrap_or_default();
+    let list = db.list_devices(None).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))))?;
     let devices: Vec<_> = list
         .into_iter()
         .map(|d| {

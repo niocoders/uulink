@@ -1,4 +1,4 @@
-use crate::auth::decode_token;
+use crate::auth::{can_control_device, decode_token};
 use crate::db::DeviceRecord;
 use crate::state::{AppState, MonitorInfo, OnlineHost};
 use axum::{
@@ -68,26 +68,29 @@ async fn handle_host_socket(
         q.os.trim().to_string()
     };
 
-    let mut owner_id: Option<i64> = None;
-    if !q.token.trim().is_empty() {
-        let secret = state.config.read().await.jwt_secret.clone();
-        if let Ok(claims) = decode_token(q.token.trim(), &secret) {
-            owner_id = Some(claims.sub);
-        }
-    }
-
-    if let Ok(db) = state.require_db().await {
-        let _ = db.upsert_device(&DeviceRecord {
-            device_id: device_id.clone(),
-            owner_id,
-            name: host_name.clone(),
-            remark: String::new(),
-            os: host_os.clone(),
-            access_password: q.password.clone(),
-            monitors_json: "[]".to_string(),
-            last_ip: String::new(),
-            last_seen: Utc::now().to_rfc3339(),
-        });
+    let secret = state.config.read().await.jwt_secret.clone();
+    let Ok(claims) = decode_token(q.token.trim(), &secret) else {
+        let _ = ws_tx.send(Message::Text(json!({"type":"error","message":"请登录后登记设备"}).to_string())).await;
+        return;
+    };
+    let Ok(db) = state.require_db().await else {
+        return;
+    };
+    let owner_id = Some(claims.sub);
+    let enrollment = db.upsert_device(&DeviceRecord {
+        device_id: device_id.clone(),
+        owner_id,
+        name: host_name.clone(),
+        remark: String::new(),
+        os: host_os.clone(),
+        access_password: q.password.clone(),
+        monitors_json: "[]".to_string(),
+        last_ip: String::new(),
+        last_seen: Utc::now().to_rfc3339(),
+    });
+    if enrollment.is_err() {
+        let _ = ws_tx.send(Message::Text(json!({"type":"error","message":"设备登记失败或归属不匹配"}).to_string())).await;
+        return;
     }
 
     state.hosts.insert(
@@ -216,38 +219,15 @@ async fn handle_control_socket(
     let host_os = host_ref.os.clone();
     drop(host_ref);
 
-    // 鉴权：管理员 / 设备拥有者 / 正确访问密码
-    let mut allowed = false;
-    let dev_rec = state
-        .require_db()
-        .await
-        .ok()
-        .and_then(|db| db.get_device(&device_id).ok().flatten());
-
-    if !q.token.trim().is_empty() {
-        let secret = state.config.read().await.jwt_secret.clone();
-        if let Ok(claims) = decode_token(q.token.trim(), &secret) {
-            if claims.role == "admin"
-                || dev_rec.as_ref().and_then(|d| d.owner_id) == Some(claims.sub)
-            {
-                allowed = true;
-            }
-        }
-    }
-    if !allowed {
-        match &dev_rec {
-            Some(d) if d.access_password.is_empty() || d.access_password == q.password => {
-                allowed = true;
-            }
-            None => allowed = true,
-            _ => {}
-        }
-    }
-
+    // Fail closed when the database or account is unavailable.
+    let dev_rec = state.require_db().await.ok().and_then(|db| db.get_device(&device_id).ok().flatten());
+    let secret = state.config.read().await.jwt_secret.clone();
+    let allowed = decode_token(q.token.trim(), &secret).ok()
+        .is_some_and(|claims| can_control_device(&claims, dev_rec.as_ref()));
     if !allowed {
         let _ = ws_tx
             .send(Message::Text(
-                json!({ "type": "error", "message": "访问密码错误或无权限控制该设备" }).to_string(),
+                json!({ "type": "error", "message": "请登录设备所属账号；跨账号控制需要单独授权" }).to_string(),
             ))
             .await;
         return;

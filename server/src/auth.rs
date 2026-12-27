@@ -1,4 +1,4 @@
-use crate::config::generate_random_hex;
+use crate::db::DeviceRecord;
 use crate::state::AppState;
 use axum::{
     async_trait,
@@ -11,6 +11,7 @@ use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation}
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use argon2::{Argon2, password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString, rand_core::OsRng}};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
@@ -21,12 +22,16 @@ pub struct Claims {
 }
 
 pub fn hash_password(password: &str) -> String {
-    let salt = generate_random_hex(12);
-    let digest = pbkdf_sha256(password, &salt);
-    format!("{salt}${digest}")
+    let salt = SaltString::generate(&mut OsRng);
+    Argon2::default().hash_password(password.as_bytes(), &salt)
+        .expect("valid Argon2id parameters and salt").to_string()
 }
 
 pub fn verify_password(password: &str, stored: &str) -> bool {
+    if let Ok(hash) = PasswordHash::new(stored) {
+        return Argon2::default().verify_password(password.as_bytes(), &hash).is_ok();
+    }
+    // Legacy account hashes are verified only for migration at successful login.
     let Some((salt, expected)) = stored.split_once('$') else {
         return false;
     };
@@ -42,6 +47,17 @@ fn pbkdf_sha256(password: &str, salt: &str) -> String {
         current = hasher.finalize().to_vec();
     }
     hex::encode(current)
+}
+
+/// Owner-only remote session authorization for enrolled devices. Unknown or unbound devices fail closed.
+/// Cross-account support requires a separate expiring, locally approved grant.
+pub fn can_control_device(claims: &Claims, device: Option<&DeviceRecord>) -> bool {
+    device.and_then(|d| d.owner_id).is_some_and(|owner| owner == claims.sub)
+}
+
+/// Global management is separate from remote-control grants.
+pub fn can_manage_device(claims: &Claims, device: Option<&DeviceRecord>) -> bool {
+    device.is_some_and(|d| claims.role == "admin" || d.owner_id == Some(claims.sub))
 }
 
 pub fn issue_token(
@@ -144,6 +160,28 @@ mod tests {
         let h = hash_password("MyStrongPwd!123");
         assert!(verify_password("MyStrongPwd!123", &h));
         assert!(!verify_password("WrongPwd", &h));
+        assert!(h.starts_with("$argon2id$"));
+        let old = format!("legacy${}", pbkdf_sha256("old_password", "legacy"));
+        assert!(verify_password("old_password", &old));
+        assert!(!verify_password("wrong", &old));
+    }
+
+    #[test]
+    fn device_access_requires_enrollment_and_matching_owner_or_admin() {
+        let owner = Claims { sub: 1, username: "owner".into(), role: "user".into(), exp: usize::MAX };
+        let other = Claims { sub: 2, username: "other".into(), role: "user".into(), exp: usize::MAX };
+        let admin = Claims { sub: 3, username: "admin".into(), role: "admin".into(), exp: usize::MAX };
+        let mut device = DeviceRecord { device_id: "test".into(), owner_id: Some(1), name: "test".into(),
+            remark: String::new(), os: "test".into(), access_password: String::new(), monitors_json: "[]".into(),
+            last_ip: String::new(), last_seen: String::new() };
+        assert!(can_control_device(&owner, Some(&device)));
+        assert!(!can_control_device(&admin, Some(&device)));
+        assert!(can_manage_device(&admin, Some(&device)));
+        assert!(!can_control_device(&other, Some(&device)));
+        assert!(!can_control_device(&admin, None));
+        device.owner_id = None;
+        assert!(!can_control_device(&owner, Some(&device)));
+        assert!(!can_control_device(&admin, Some(&device)));
     }
 
     #[test]

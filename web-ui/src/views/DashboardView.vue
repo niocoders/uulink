@@ -83,58 +83,15 @@
           </div>
 
           <div class="cred-block">
-            <div class="cred-label">验证码</div>
-            <div class="cred-row">
-              <span class="pwd-code mono">
-                {{ hidePwd ? '••••••' : hostInfo.access_password || '(免密仅限本人账号)' }}
-              </span>
-              <button
-                class="icon-btn"
-                :title="hidePwd ? '显示验证码' : '隐藏验证码'"
-                @click="hidePwd = !hidePwd"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  width="16"
-                  height="16"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                >
-                  <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
-                  <circle
-                    cx="12"
-                    cy="12"
-                    r="3"
-                  />
-                </svg>
-              </button>
-              <button
-                class="icon-btn"
-                title="刷新随机验证码"
-                @click="regeneratePwd"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  width="16"
-                  height="16"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                >
-                  <path d="M23 4v6h-6M1 20v-6h6" />
-                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-                </svg>
-              </button>
-            </div>
+            <div class="cred-label">访问策略</div>
+            <div class="cred-row">仅设备所属账号可控制</div>
           </div>
-
           <div class="local-foot">
             <button
               class="btn btn-sm"
               @click="copyInvite"
             >
-              复制邀请口令
+              复制设备信息
             </button>
             <span
               v-if="hostInfo.rdp_enabled"
@@ -177,7 +134,7 @@
           </div>
           <div class="wh-title">网页免安装控制台</div>
           <p class="wh-desc">
-            当前可在右侧直接输入设备代码发起<strong>网页在线远控</strong>或下载 <strong>.rdp 唤起系统 MSTSC</strong>。如需让本机被他人控制，请安装 1.9MB Windows 客户端。
+            登录设备所属账号后，可在右侧发起<strong>网页远控</strong>。RDP 须由管理员在可信内网配置；跨账号控制须单独授权。
           </p>
           <div class="wh-meta">
             <span>本机主机名：Web Browser</span>
@@ -207,17 +164,7 @@
             />
           </div>
 
-          <div>
-            <label class="field-label">验证码（登录同一账号可免填）</label>
-            <input
-              v-model="remotePwd"
-              type="password"
-              class="input"
-              placeholder="选填：对方设备的访问验证码"
-              @keyup.enter="startWebRemote"
-            />
-          </div>
-
+          <div class="field-label">请登录设备所属账号，跨账号远控授权功能开发中。</div>
           <div class="action-buttons">
             <button
               class="btn btn-primary btn-lg"
@@ -374,8 +321,8 @@ function copyText(text: string, tip: string) {
 
 function copyInvite() {
   if (!hostInfo.value) return;
-  const msg = `UULink 远程协助\n设备代码：${formatDeviceCode(hostInfo.value.device_id)}\n验证码：${hostInfo.value.access_password}`;
-  copyText(msg, '已复制设备代码与验证码邀请口令');
+  const msg = `UULink 远程协助\n设备代码：${formatDeviceCode(hostInfo.value.device_id)}\n访问策略：设备所属账号`;
+  copyText(msg, '已复制设备信息');
 }
 
 async function regeneratePwd() {

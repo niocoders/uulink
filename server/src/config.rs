@@ -43,7 +43,7 @@ impl Default for ServerConfig {
             sqlite_path: "data/uulink.db".to_string(),
             external_db_dsn: String::new(),
             jwt_secret: generate_random_hex(32),
-            allow_register: true,
+            allow_register: false,
             default_fps: 60,
             default_quality: 82,
             max_bitrate_mbps: 50,

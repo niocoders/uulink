@@ -505,16 +505,11 @@ function handleUserBoxClick() {
 }
 
 async function ensureDesktopHostStarted() {
-  if (!isDesktop) return;
+  if (!isDesktop || !getToken()) return;
   try {
-    const info = await desktopBridge.getHostInfo();
-    if (info) {
-      await desktopBridge.startHostAgent({
-        serverUrl: getServerBaseUrl(),
-        token: getToken(),
-        accessPassword: info.access_password,
-      });
-    }
+    await desktopBridge.startHostAgent({
+      serverUrl: getServerBaseUrl(), token: getToken(), accessPassword: '',
+    });
   } catch {
     // ignore
   }
@@ -541,8 +536,10 @@ async function bootstrap() {
       } catch {
         setToken('');
         currentUser.value = null;
+        if (isDesktop) await desktopBridge.stopHostAgent().catch(() => {});
       }
     }
+    if (currentUser.value?.role === 'admin') activeTab.value = 'admin';
     await ensureDesktopHostStarted();
   } catch {
     serverConnected.value = false;
@@ -556,6 +553,7 @@ async function onSetupCompleted(payload: { user: UserInfo; brandName: string }) 
   needSetupWizard.value = false;
   serverConnected.value = true;
   currentUser.value = payload.user;
+  if (payload.user.role === 'admin') activeTab.value = 'admin';
   brandName.value = payload.brandName;
   showToast('服务端初始化成功！');
   await ensureDesktopHostStarted();
@@ -563,12 +561,15 @@ async function onSetupCompleted(payload: { user: UserInfo; brandName: string }) 
 
 async function onAuthenticated(user: UserInfo) {
   currentUser.value = user;
+  if (user.role === 'admin') activeTab.value = 'admin';
   showAuthModal.value = false;
   showToast(`已登录账号：${user.username}`);
   await ensureDesktopHostStarted();
 }
 
-function logout() {
+async function logout() {
+  activeSession.value = null;
+  if (isDesktop) await desktopBridge.stopHostAgent().catch(() => {});
   setToken('');
   currentUser.value = null;
   if (activeTab.value === 'admin') activeTab.value = 'remote';

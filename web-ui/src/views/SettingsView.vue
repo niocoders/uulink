@@ -163,27 +163,8 @@
           </div>
 
           <div class="kv-row">
-            <div>
-              <div class="kv-title">本机固定访问验证码</div>
-              <div class="kv-desc">他人通过设备代码连接本机时需验证此密码（本人登录同账号可免密直连）</div>
-            </div>
-            <div style="display: flex; gap: 8px; align-items: center">
-              <input
-                v-model="newAccessPwd"
-                class="input mono"
-                style="width: 150px; height: 34px"
-                placeholder="输入新验证码"
-              />
-              <button
-                class="btn btn-primary btn-sm"
-                style="height: 34px"
-                @click="saveAccessPwd"
-              >
-                更新验证码
-              </button>
-            </div>
+            <div><div class="kv-title">设备访问策略</div><div class="kv-desc">仅所属账号可控制本机。跨账号访问需后续独立授权。</div></div>
           </div>
-
           <div class="kv-row">
             <div>
               <div class="kv-title">Windows 原生远程桌面 (MSTSC 3389)</div>
@@ -279,7 +260,7 @@
             v-if="isDesktop && updateStatus"
             class="ab-row"
           >
-            <span>客户端版本 / 无感自动更新</span>
+            <span>客户端版本 / 安全更新检查</span>
             <div style="display: flex; align-items: center; gap: 10px">
               <span class="mono">v{{ updateStatus.current_version }}</span>
               <span class="badge badge-online">{{ updateStatus.message }}</span>
@@ -355,17 +336,17 @@ const defaultPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444'
 const presets = [
   {
     key: 'office444',
-    title: '办公真彩 4:4:4 (60 FPS · 推荐)',
+    title: '办公高画质（目标 60 FPS）',
     desc: '针对代码编辑器、文档表格优化，高清晰度低延迟，文字边缘锐利不发虚',
   },
   {
     key: 'uhd4k',
-    title: '4K 原画超清 (60 FPS)',
+    title: '原始分辨率高画质（目标 60 FPS）',
     desc: '最高图像质量采样，适合设计审稿与高清大屏显示器',
   },
   {
     key: 'esports144',
-    title: '极速高刷模式 (120 / 144 FPS)',
+    title: '高刷模式（最高目标 120 FPS）',
     desc: '动态帧率拉满，降低单帧压缩耗时，鼠标跟手感最佳',
   },
   {

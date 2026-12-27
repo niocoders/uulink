@@ -34,6 +34,11 @@ pub async fn login(
         ));
     }
 
+    if !user.password_hash.starts_with("$argon2id$") {
+        let upgraded = hash_password(&req.password);
+        db.update_user_password_hash(user.id, &user.password_hash, &upgraded)
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"账户安全升级失败，请稍后重试"}))))?;
+    }
     let secret = state.config.read().await.jwt_secret.clone();
     let token = issue_token(user.id, &user.username, &user.role, &secret).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))

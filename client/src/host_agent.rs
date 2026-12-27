@@ -129,6 +129,7 @@ pub async fn run_host_agent(
                 let qual = qual_stream.load(Ordering::Relaxed);
                 let scale = (scale_stream.load(Ordering::Relaxed) as f32) / 100.0;
 
+                let frame_start = tokio::time::Instant::now();
                 let frame_res = tokio::task::spawn_blocking(move || capture_jpeg(mon, qual, scale))
                     .await
                     .ok()
@@ -144,7 +145,8 @@ pub async fn run_host_agent(
                     }
                 }
                 let interval_ms = (1000 / fps).max(8) as u64;
-                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                let frame_interval = Duration::from_millis(interval_ms);
+                tokio::time::sleep(frame_interval.saturating_sub(frame_start.elapsed())).await;
             }
         });
 
@@ -191,6 +193,10 @@ pub async fn run_host_agent(
                     };
 
                     match mtype {
+                        "error" if forced_vid.is_empty() && viewer_id.is_empty() => {
+                            stop_flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
                         "p2p_offer" => {
                             if let Some(sdp) = val.get("sdp").and_then(|v| v.as_str()) {
                                 let p2p_c = p2p.clone();
@@ -436,6 +442,7 @@ pub async fn run_host_agent(
         stream_task.abort();
         hb_task.abort();
         p2p.close_all().await;
+        if privacy_state.swap(false, Ordering::Relaxed) { let _ = set_privacy_curtain(&app, false); }
         active_viewers.store(0, Ordering::Relaxed);
 
         if !stop_flag.load(Ordering::Relaxed) {

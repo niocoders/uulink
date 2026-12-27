@@ -126,6 +126,13 @@ impl Database {
         .map_err(|e| format!("查询用户失败: {e}"))
     }
 
+    pub fn update_user_password_hash(&self, user_id: i64, old_hash: &str, new_hash: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
+        conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2 AND password_hash = ?3", params![new_hash, user_id, old_hash])
+            .map_err(|e| format!("更新账户密码哈希失败: {e}"))?;
+        Ok(())
+    }
+
     pub fn list_users(&self) -> Result<Vec<UserRecord>, String> {
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
         let mut stmt = conn
@@ -149,8 +156,11 @@ impl Database {
     }
 
     pub fn upsert_device(&self, dev: &DeviceRecord) -> Result<(), String> {
+        if dev.owner_id.is_none() {
+            return Err("设备必须通过已登录账号登记".to_string());
+        }
         let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute(
+        let changed = conn.execute(
             "
             INSERT INTO devices (device_id, owner_id, name, remark, os, access_password, monitors_json, last_ip, last_seen)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
@@ -158,10 +168,11 @@ impl Database {
                 owner_id = COALESCE(excluded.owner_id, devices.owner_id),
                 name = excluded.name,
                 os = excluded.os,
-                access_password = CASE WHEN excluded.access_password != '' THEN excluded.access_password ELSE devices.access_password END,
+                access_password = '',
                 monitors_json = excluded.monitors_json,
                 last_ip = excluded.last_ip,
                 last_seen = excluded.last_seen
+            WHERE devices.owner_id = excluded.owner_id
             ",
             params![
                 dev.device_id,
@@ -169,13 +180,14 @@ impl Database {
                 dev.name,
                 dev.remark,
                 dev.os,
-                dev.access_password,
+                "",
                 dev.monitors_json,
                 dev.last_ip,
                 dev.last_seen
             ],
         )
         .map_err(|e| format!("保存设备失败: {e}"))?;
+        if changed != 1 { return Err("设备已归属其他账号或需要重新登记".to_string()); }
         Ok(())
     }
 
@@ -207,7 +219,7 @@ impl Database {
         let mut out = Vec::new();
         if let Some(uid) = owner_filter {
             let mut stmt = conn
-                .prepare("SELECT device_id, owner_id, name, remark, os, access_password, monitors_json, last_ip, last_seen FROM devices WHERE owner_id = ?1 OR owner_id IS NULL ORDER BY last_seen DESC")
+                .prepare("SELECT device_id, owner_id, name, remark, os, access_password, monitors_json, last_ip, last_seen FROM devices WHERE owner_id = ?1 ORDER BY last_seen DESC")
                 .map_err(|e| format!("查询设备失败: {e}"))?;
             let rows = stmt
                 .query_map(params![uid], Self::map_device_row)
@@ -308,5 +320,13 @@ mod tests {
         let list = db.list_devices(Some(user.id)).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].remark, "公司主力机");
+        // Existing enrollment cannot be overwritten by a different account.
+        let other = db.create_user("other", "otherhash", "user").unwrap();
+        let mut forged = dev.clone();
+        forged.owner_id = Some(other.id);
+        assert!(db.upsert_device(&forged).is_err());
+        assert_eq!(db.get_device(&dev.device_id).unwrap().unwrap().owner_id, Some(user.id));
+        forged.owner_id = None;
+        assert!(db.upsert_device(&forged).is_err());
     }
 }

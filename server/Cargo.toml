@@ -1,7 +1,8 @@
 [package]
 name = "uulink-server"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
+rust-version = "1.101"
 description = "Ultra-lightweight Rust remote desktop server (Setup Wizard + P2P Signaling + Relay + Embedded Web Console)"
 license = "MIT"
 
@@ -15,6 +16,7 @@ toml = "0.8"
 rusqlite = { version = "0.31", features = ["bundled"] }
 jsonwebtoken = "9"
 sha2 = "0.10"
+argon2 = "0.5"
 hex = "0.4"
 rand = "0.8"
 uuid = { version = "1", features = ["v4"] }

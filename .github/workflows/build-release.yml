@@ -15,23 +15,38 @@ on:
         description: "仅快速编译并热更新 Linux 静态服务端二进制（true/false）"
         required: false
         default: "false"
+  pull_request:
+    branches: [main]
   push:
     tags:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-server-linux:
-    name: Server (Linux x86_64 Static MUSL)
+  verify-version:
+    name: Verify synchronized version
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Check source versions and requested release tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+        run: node scripts/check-version.mjs "$RELEASE_TAG"
+  build-server-linux:
+    name: Server (Linux x86_64 Static MUSL)
+    needs: verify-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@1.101.0
         with:
           targets: x86_64-unknown-linux-musl
 
@@ -43,14 +58,14 @@ jobs:
       - name: Build embedded Web UI
         working-directory: web-ui
         run: |
-          npm install
+          npm ci
           npm run build
 
       - name: Run Rust unit tests & build static musl release server
         working-directory: server
         run: |
-          cargo test
-          cargo build --release --target x86_64-unknown-linux-musl
+          cargo test --locked
+          cargo build --locked --release --target x86_64-unknown-linux-musl
           cp target/x86_64-unknown-linux-musl/release/uulink-server ../uulink-server-linux-x86_64
           file ../uulink-server-linux-x86_64
           ls -lh ../uulink-server-linux-x86_64
@@ -62,6 +77,7 @@ jobs:
 
   build-server-windows:
     name: Server (Windows x86_64)
+    needs: verify-version
     if: ${{ inputs.only_linux_server != 'true' }}
     runs-on: windows-latest
     steps:
@@ -69,18 +85,18 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
 
       - name: Build embedded Web UI
         working-directory: web-ui
         run: |
-          npm install
+          npm ci
           npm run build
 
       - name: Build Windows release server
         working-directory: server
         run: |
-          cargo build --release
+          cargo build --locked --release
           Copy-Item target\release\uulink-server.exe ..\uulink-server-windows-x86_64.exe
 
       - uses: actions/upload-artifact@v4
@@ -90,6 +106,7 @@ jobs:
 
   build-client-windows:
     name: Client (Windows x64 Tauri v2)
+    needs: verify-version
     if: ${{ inputs.only_linux_server != 'true' }}
     runs-on: windows-latest
     env:
@@ -99,18 +116,19 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.101.0
 
       - name: Build Web UI for Tauri
         working-directory: web-ui
         run: |
-          npm install
+          npm ci
           npm run build
 
       - name: Build Windows Tauri v2 installer
         working-directory: client
         shell: bash
         run: |
+          cargo test --locked
           npx --yes @tauri-apps/cli@2 build --bundles nsis,msi
           mkdir -p ../win-artifacts
           find target/release/bundle -type f \( -name "*.exe" -o -name "*.msi" \) -exec cp -v {} ../win-artifacts/ \;
@@ -123,6 +141,7 @@ jobs:
 
   build-client-linux:
     name: Client (Linux x64 Tauri v2)
+    needs: verify-version
     if: ${{ inputs.only_linux_server != 'true' }}
     runs-on: ubuntu-latest
     env:
@@ -132,9 +151,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: "1.88.0"
+      - uses: dtolnay/rust-toolchain@1.101.0
 
       - name: Install Linux GTK/WebKit & X11 build libraries
         run: |
@@ -155,12 +172,13 @@ jobs:
       - name: Build Web UI for Tauri
         working-directory: web-ui
         run: |
-          npm install
+          npm ci
           npm run build
 
       - name: Build Linux Tauri v2 package (.deb)
         working-directory: client
         run: |
+          cargo test --locked
           npx --yes @tauri-apps/cli@2 build --bundles deb
           mkdir -p ../linux-artifacts
           find target/release/bundle -type f \( -name "*.deb" -o -name "*.AppImage" \) -exec cp -v {} ../linux-artifacts/ \;
@@ -173,9 +191,11 @@ jobs:
 
   release:
     name: Publish GitHub Release
+    permissions:
+      contents: write
     needs: [build-server-linux, build-server-windows, build-client-windows, build-client-linux]
     runs-on: ubuntu-latest
-    if: ${{ always() && !cancelled() && needs.build-server-linux.result == 'success' && (inputs.only_linux_server == 'true' || (needs.build-server-windows.result == 'success' && needs.build-client-windows.result == 'success')) && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') }}
+    if: ${{ always() && !cancelled() && needs.build-server-linux.result == 'success' && (inputs.only_linux_server == 'true' || (needs.build-server-windows.result == 'success' && needs.build-client-windows.result == 'success' && needs.build-client-linux.result == 'success')) && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) }}
     steps:
       - uses: actions/download-artifact@v4
         with:

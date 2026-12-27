@@ -31,7 +31,7 @@
             class="net-tag"
             :class="transportMode === 'p2p' ? 'p2p' : 'relay'"
           >
-            {{ transportMode === 'p2p' ? 'P2P 直连' : '中继转发' }}
+            {{ transportMode === 'p2p' ? 'WebRTC' : 'WebSocket 中继' }}
           </span>
           <i>|</i>
           <span class="mono">{{ rttMs }}ms</span>
@@ -61,9 +61,9 @@
           class="hud-sel"
           @change="applyPreset"
         >
-          <option value="office444">办公真彩 4:4:4</option>
+          <option value="office444">办公高画质</option>
           <option value="uhd4k">4K 原画超清</option>
-          <option value="esports144">144Hz 极速高刷</option>
+          <option value="esports144">最高 120 FPS（目标）</option>
           <option value="eco">弱网流畅</option>
         </select>
 
@@ -314,6 +314,8 @@ let fpsCounter = 0;
 let fpsTimer: number | undefined;
 let lastMoveTs = 0;
 let rendering = false;
+let pendingFrame: Blob | null = null;
+let disposed = false;
 
 const rttColor = computed(() => {
   if (rttMs.value <= 0) return '#94a3b8';
@@ -350,7 +352,7 @@ function handleP2pFrameChunk(buf: ArrayBuffer) {
   const frameId = dv.getUint32(0, false);
   const chunkIdx = dv.getUint16(4, false);
   const totalChunks = dv.getUint16(6, false);
-  if (totalChunks === 0 || chunkIdx >= totalChunks) return;
+  if (totalChunks === 0 || totalChunks > 1100 || chunkIdx >= totalChunks || buf.byteLength > 15008) return;
 
   let bucket = frameBuckets.get(frameId);
   if (!bucket) {
@@ -428,11 +430,11 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
     };
 
     ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
-    framesDc = pc.createDataChannel('frames', { ordered: true });
+    framesDc = pc.createDataChannel('frames', { ordered: false, maxRetransmits: 0 });
     framesDc.binaryType = 'arraybuffer';
     framesDc.onopen = () => {
       transportMode.value = 'p2p';
-      emit('toast', '已自动建立 P2P 点对点直连（0 服务器带宽消耗）');
+      emit('toast', '已建立 WebRTC 连接；实际直连或 TURN 以网络统计为准');
     };
     framesDc.onclose = () => {
       transportMode.value = 'relay';
@@ -571,6 +573,11 @@ function handleUploadFile(e: Event) {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
+  if (file.size > 25 * 1024 * 1024) {
+    emit('toast', '单文件上限 25 MiB，目前仅支持 UULink Transfers 共享目录');
+    input.value = '';
+    return;
+  }
   const reader = new FileReader();
   reader.onload = () => {
     const b64 = String(reader.result || '').split(',')[1] || '';
@@ -605,7 +612,9 @@ function toggleFullscreen() {
 }
 
 async function renderFrame(blob: Blob) {
-  if (rendering) return;
+  if (disposed) return;
+  if (blob.size > 16 * 1024 * 1024) return;
+  if (rendering) { pendingFrame = blob; return; }
   rendering = true;
   try {
     const bmp = await createImageBitmap(blob);
@@ -628,6 +637,9 @@ async function renderFrame(blob: Blob) {
     // skip corrupt frame
   } finally {
     rendering = false;
+    const latest = pendingFrame;
+    pendingFrame = null;
+    if (latest && !disposed) void renderFrame(latest);
   }
 }
 
@@ -715,6 +727,15 @@ onMounted(() => {
     }
   };
 
+  ws.onclose = () => {
+    closeP2p();
+    if (pingTimer) clearInterval(pingTimer);
+    if (fpsTimer) clearInterval(fpsTimer);
+    if (!disposed) {
+      statusText.value = '连接已断开，请关闭会话后重新连接';
+      connecting.value = true;
+    }
+  };
   ws.onerror = () => {
     statusText.value = '无法连接服务器，请检查「设置 - 服务器设置」';
     connecting.value = true;
@@ -722,6 +743,8 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  disposed = true;
+  pendingFrame = null;
   if (pingTimer) clearInterval(pingTimer);
   if (fpsTimer) clearInterval(fpsTimer);
   closeP2p();

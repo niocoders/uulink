@@ -145,6 +145,7 @@ async fn start_host_agent(
     token: String,
     access_password: String,
 ) -> Result<(), String> {
+    if token.trim().is_empty() { return Err("请先登录，再启动被控服务".into()); }
     // 如果被控服务已在运行且连接参数完全一致，则无需重复断开重连
     let already_same = {
         let guard = state.identity.lock().map_err(|_| "锁异常".to_string())?;
@@ -214,6 +215,10 @@ fn stop_host_agent(state: State<'_, ClientState>) -> Result<(), String> {
         }
     }
     state.agent_running.store(false, Ordering::Relaxed);
+    if let Ok(mut identity) = state.identity.lock() {
+        identity.token.clear();
+        save_identity(&identity);
+    }
     Ok(())
 }
 
@@ -332,7 +337,7 @@ pub fn run() {
         .manage(state)
         .setup(move |app| {
             // 软件打开后默认立即启动后台被控服务（若已保存服务器地址）
-            if !startup_identity.server_url.trim().is_empty() {
+            if !startup_identity.server_url.trim().is_empty() && !startup_identity.token.trim().is_empty() {
                 boot_updater.set_server_url(&startup_identity.server_url);
                 let stop_flag = Arc::new(AtomicBool::new(false));
                 if let Ok(mut g) = app.state::<ClientState>().agent_stop.lock() {
