@@ -4,11 +4,12 @@ import base64, json, os, pathlib, socket, struct, subprocess, sys, tempfile, tim
 binary=pathlib.Path(sys.argv[1]).resolve()
 
 class Ws:
-    def __init__(self,port,path):
+    def __init__(self,port,path,token=None):
         self.s=socket.create_connection(("127.0.0.1",port),timeout=5)
         self.s.settimeout(5)
         key=base64.b64encode(os.urandom(16)).decode()
-        self.s.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        auth=f"Authorization: Bearer {token}\r\n" if token else ""
+        self.s.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n{auth}\r\n").encode())
         head=b""
         while not head.endswith(b"\r\n\r\n"):
             head+=self.read(1)
@@ -70,7 +71,7 @@ with tempfile.TemporaryDirectory() as tmp:
         result=request("/api/admin/config",policy,admin,"PUT")["stream_policy"]
         assert result=={"default_fps":30,"default_quality":70,"max_fps":30,"max_quality":70,"max_bitrate_mbps":2}
         query=urllib.parse.urlencode({"token":token})
-        host=Ws(port,"/ws/host/ci-device?"+query)
+        host=Ws(port,"/ws/host/ci-device",token)
         p=host.recv();assert p["type"]=="stream_policy" and p["policy"]==result
         viewer=Ws(port,"/ws/control/ci-device?"+query)
         ready=viewer.recv();assert ready["type"]=="session_ready" and ready["stream_policy"]==result

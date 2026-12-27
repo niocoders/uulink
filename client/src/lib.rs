@@ -36,7 +36,8 @@ struct LocalIdentity {
     access_password: String,
     #[serde(default)]
     server_url: String,
-    #[serde(default)]
+    // Read legacy identity only to remove persisted bearer token; never serialize it again.
+    #[serde(default,skip_serializing)]
     token: String,
 }
 
@@ -50,16 +51,22 @@ pub struct HostInfoDto {
     pub rdp_enabled: bool,
     pub agent_running: bool,
     pub privacy_active: bool,
+    pub agent_connected:bool,
+    pub active_viewers:usize,
 }
 
 struct ClientState {
     identity: Mutex<LocalIdentity>,
     agent_running: Arc<AtomicBool>,
-    agent_stop: Mutex<Option<Arc<AtomicBool>>>,
+    agent_task:tokio::sync::Mutex<Option<AgentTask>>,
+    agent_connected:Arc<AtomicBool>,
+    agent_stopping:Arc<AtomicBool>,
     privacy_active: Arc<AtomicBool>,
     active_viewers: Arc<AtomicUsize>,
     updater: Arc<UpdaterState>,
 }
+
+struct AgentTask{stop:Arc<AtomicBool>,task:tokio::task::JoinHandle<()>}
 
 fn identity_file() -> PathBuf {
     dirs::config_dir()
@@ -71,8 +78,9 @@ fn identity_file() -> PathBuf {
 fn load_or_create_identity() -> LocalIdentity {
     let path = identity_file();
     if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(id) = serde_json::from_str::<LocalIdentity>(&raw) {
+        if let Ok(mut id) = serde_json::from_str::<LocalIdentity>(&raw) {
             if id.device_id.len() >= 6 {
+                id.token.clear();id.access_password.clear();save_identity(&id);
                 return id;
             }
         }
@@ -81,12 +89,7 @@ fn load_or_create_identity() -> LocalIdentity {
     let device_id: String = (0..8)
         .map(|_| char::from(b'0' + rng.gen_range(0..10)))
         .collect();
-    let access_password: String = (0..6)
-        .map(|_| {
-            const CHARS: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
-            CHARS[rng.gen_range(0..CHARS.len())] as char
-        })
-        .collect();
+    let access_password=String::new();
     let id = LocalIdentity {
         device_id,
         access_password,
@@ -103,7 +106,12 @@ fn save_identity(id: &LocalIdentity) {
         let _ = fs::create_dir_all(parent);
     }
     if let Ok(raw) = serde_json::to_string_pretty(id) {
-        let _ = fs::write(path, raw);
+        let mut options=fs::OpenOptions::new();options.write(true).create(true).truncate(true);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+        if let Ok(mut file)=options.open(&path){
+            #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;let _=file.set_permissions(fs::Permissions::from_mode(0o600));}
+            use std::io::Write;let _=file.write_all(raw.as_bytes());
+        }
     }
 }
 
@@ -138,100 +146,72 @@ async fn get_host_info(state: State<'_, ClientState>) -> Result<HostInfoDto, Str
         rdp_enabled,
         agent_running: state.agent_running.load(Ordering::Relaxed),
         privacy_active: state.privacy_active.load(Ordering::Relaxed),
+        agent_connected:state.agent_connected.load(Ordering::Relaxed),
+        active_viewers:state.active_viewers.load(Ordering::Relaxed),
     })
 }
 
+#[derive(Debug,Serialize)]
+struct LocalHostStatus{running:bool,connected:bool,stopping:bool,active_viewers:usize}
 #[tauri::command]
-async fn start_host_agent(
-    app: AppHandle,
-    state: State<'_, ClientState>,
-    server_url: String,
-    token: String,
-    access_password: String,
-) -> Result<(), String> {
-    if token.trim().is_empty() { return Err("请先登录，再启动被控服务".into()); }
-    // 如果被控服务已在运行且连接参数完全一致，则无需重复断开重连
-    let already_same = {
-        let guard = state.identity.lock().map_err(|_| "锁异常".to_string())?;
-        state.agent_running.load(Ordering::Relaxed)
-            && guard.server_url == server_url
-            && guard.token == token
-            && (access_password.is_empty() || guard.access_password == access_password)
+fn get_local_host_status(state:State<'_,ClientState>)->LocalHostStatus{
+    LocalHostStatus{running:state.agent_running.load(Ordering::Relaxed),connected:state.agent_connected.load(Ordering::Relaxed),
+        stopping:state.agent_stopping.load(Ordering::Relaxed),active_viewers:state.active_viewers.load(Ordering::Relaxed)}
+}
+fn trusted_server_url(raw:&str)->bool{
+    let Ok(u)=reqwest::Url::parse(raw)else{return false};
+    let local=matches!(u.host_str(),Some("localhost"|"127.0.0.1"|"[::1]"|"::1"));
+    u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none()&&u.path()=="/"&&
+        (u.scheme()=="https"||(u.scheme()=="http"&&local))
+}
+#[tauri::command]
+async fn start_host_agent(app:AppHandle,state:State<'_,ClientState>,server_url:String,token:String,access_password:String,confirmed:bool)->Result<(),String>{
+    if !confirmed{return Err("必须由本机用户明确开启被控服务".into())}
+    if token.trim().is_empty(){return Err("请先登录，再启动被控服务".into())}
+    if !trusted_server_url(&server_url){return Err("远程服务地址必须使用 HTTPS；仅本机回环允许 HTTP".into())}
+    let server_url=reqwest::Url::parse(&server_url).map_err(|_|"服务地址无效".to_string())?.origin().ascii_serialization();
+    let mut task_slot=state.agent_task.lock().await;
+    if task_slot.as_ref().is_some_and(|a|!a.task.is_finished()){return Err("本机被控服务已开启或正在停止；请先暂停".into())}
+    if let Some(old)=task_slot.take(){let _=old.task.await;}
+    let id={
+        let mut guard=state.identity.lock().map_err(|_|"锁异常".to_string())?;
+        let _=access_password;guard.access_password.clear();
+        guard.server_url=server_url.clone();guard.token.clear();save_identity(&guard);guard.clone()
     };
-    if already_same {
-        return Ok(());
-    }
-
-    // 先停旧实例
-    if let Ok(mut guard) = state.agent_stop.lock() {
-        if let Some(old_stop) = guard.take() {
-            old_stop.store(true, Ordering::Relaxed);
-        }
-    }
-
-    let id = {
-        let mut guard = state.identity.lock().map_err(|_| "锁异常".to_string())?;
-        if !access_password.is_empty() {
-            guard.access_password = access_password.clone();
-        }
-        guard.server_url = server_url.clone();
-        guard.token = token.clone();
-        save_identity(&guard);
-        guard.clone()
-    };
-
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut guard) = state.agent_stop.lock() {
-        *guard = Some(stop_flag.clone());
-    }
-    state.agent_running.store(true, Ordering::Relaxed);
-
-    let running_flag = state.agent_running.clone();
-    let privacy_flag = state.privacy_active.clone();
-    let viewers_flag = state.active_viewers.clone();
-    state.updater.set_server_url(&server_url);
-    let host = hostname::get()
-        .map(|h| h.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "MyPC".to_string());
-
-    let cfg = HostAgentConfig {
-        server_url,
-        device_id: id.device_id,
-        hostname: host,
-        os: os_label(),
-        token,
-        access_password: id.access_password,
-    };
-
-    tauri::async_runtime::spawn(async move {
-        run_host_agent(app, cfg, stop_flag, privacy_flag, viewers_flag).await;
-        running_flag.store(false, Ordering::Relaxed);
+    let stop=Arc::new(AtomicBool::new(false));let stop_for_task=stop.clone();
+    state.agent_running.store(true,Ordering::Relaxed);state.agent_connected.store(false,Ordering::Relaxed);
+    state.agent_stopping.store(false,Ordering::Relaxed);
+    let running=state.agent_running.clone();let connected=state.agent_connected.clone();
+    let stopping=state.agent_stopping.clone();let privacy=state.privacy_active.clone();let viewers=state.active_viewers.clone();
+    let host=hostname::get().map(|h|h.to_string_lossy().to_string()).unwrap_or_else(|_|"MyPC".to_string());
+    let cfg=HostAgentConfig{server_url,device_id:id.device_id,hostname:host,os:os_label(),token};
+    let task=tokio::spawn(async move{
+        run_host_agent(app,cfg,stop_for_task,privacy,viewers,connected.clone()).await;
+        connected.store(false,Ordering::Relaxed);stopping.store(false,Ordering::Relaxed);running.store(false,Ordering::Relaxed);
     });
-
-    Ok(())
+    *task_slot=Some(AgentTask{stop,task});Ok(())
 }
-
-#[tauri::command]
-fn stop_host_agent(state: State<'_, ClientState>) -> Result<(), String> {
-    if let Ok(mut guard) = state.agent_stop.lock() {
-        if let Some(flag) = guard.take() {
-            flag.store(true, Ordering::Relaxed);
+async fn stop_local_host(state:&ClientState)->Result<(),String>{
+    let mut slot=state.agent_task.lock().await;
+    if let Some(mut agent)=slot.take(){
+        state.agent_stopping.store(true,Ordering::Relaxed);
+        agent.stop.store(true,Ordering::Relaxed);
+        if tokio::time::timeout(std::time::Duration::from_secs(12),&mut agent.task).await.is_err(){
+            *slot=Some(agent);return Err("正在停止被控连接，请稍候再试".into())
         }
     }
-    state.agent_running.store(false, Ordering::Relaxed);
-    if let Ok(mut identity) = state.identity.lock() {
-        identity.token.clear();
-        save_identity(&identity);
-    }
+    state.agent_running.store(false,Ordering::Relaxed);state.agent_connected.store(false,Ordering::Relaxed);
+    state.agent_stopping.store(false,Ordering::Relaxed);state.active_viewers.store(0,Ordering::Relaxed);
     Ok(())
 }
+#[tauri::command]
+async fn stop_host_agent(state:State<'_,ClientState>)->Result<(),String>{stop_local_host(state.inner()).await}
 
 #[tauri::command]
 fn update_access_password(state: State<'_, ClientState>, password: String) -> Result<(), String> {
     let mut guard = state.identity.lock().map_err(|_| "锁异常".to_string())?;
-    guard.access_password = password;
-    save_identity(&guard);
-    Ok(())
+    let _=password;guard.access_password.clear();save_identity(&guard);
+    Err("旧版访问验证码功能已停用；仅所属账号可连接".into())
 }
 
 #[tauri::command]
@@ -318,24 +298,19 @@ fn window_close(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let identity = load_or_create_identity();
-    let startup_identity = identity.clone();
     let active_viewers = Arc::new(AtomicUsize::new(0));
     let updater = Arc::new(UpdaterState::new());
     let bg_viewers = active_viewers.clone();
     let bg_updater = updater.clone();
     let agent_running = Arc::new(AtomicBool::new(false));
-    let agent_stop: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
     let privacy_active = Arc::new(AtomicBool::new(false));
-
-    let boot_running = agent_running.clone();
-    let boot_privacy = privacy_active.clone();
-    let boot_viewers = active_viewers.clone();
-    let boot_updater = updater.clone();
 
     let state = ClientState {
         identity: Mutex::new(identity),
         agent_running,
-        agent_stop,
+        agent_task:tokio::sync::Mutex::new(None),
+        agent_connected:Arc::new(AtomicBool::new(false)),
+        agent_stopping:Arc::new(AtomicBool::new(false)),
         privacy_active,
         active_viewers,
         updater,
@@ -344,40 +319,16 @@ pub fn run() {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
-            // 软件打开后默认立即启动后台被控服务（若已保存服务器地址）
-            if !startup_identity.server_url.trim().is_empty() && !startup_identity.token.trim().is_empty() {
-                boot_updater.set_server_url(&startup_identity.server_url);
-                let stop_flag = Arc::new(AtomicBool::new(false));
-                if let Ok(mut g) = app.state::<ClientState>().agent_stop.lock() {
-                    *g = Some(stop_flag.clone());
-                }
-                boot_running.store(true, Ordering::Relaxed);
-                let host = hostname::get()
-                    .map(|h| h.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| "MyPC".to_string());
-                let cfg = HostAgentConfig {
-                    server_url: startup_identity.server_url.clone(),
-                    device_id: startup_identity.device_id.clone(),
-                    hostname: host,
-                    os: os_label(),
-                    token: startup_identity.token.clone(),
-                    access_password: startup_identity.access_password.clone(),
-                };
-                let app_for_agent = app.handle().clone();
-                let running_for_agent = boot_running.clone();
-                tauri::async_runtime::spawn(async move {
-                    run_host_agent(app_for_agent, cfg, stop_flag, boot_privacy, boot_viewers).await;
-                    running_for_agent.store(false, Ordering::Relaxed);
-                });
-            }
+            // Local opt-in is required after every application launch; no persisted bearer token.
             spawn_background_updater(app.handle().clone(), bg_updater, bg_viewers);
             let show_item = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "完全退出 UULink", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let stop_item=MenuItem::with_id(app,"stop-host","暂停本机被控 / 结束连接",true,None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item,&stop_item,&quit_item])?;
 
-            let mut builder = TrayIconBuilder::new()
+            let mut builder = TrayIconBuilder::with_id("uulink-main")
                 .menu(&menu)
-                .tooltip("UULink 远程控制（后台守护中）")
+                .tooltip("UULink · 本机被控已暂停")
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(w) = app.get_webview_window("main") {
@@ -385,8 +336,16 @@ pub fn run() {
                             let _ = w.set_focus();
                         }
                     }
+                    "stop-host" => {
+                        let app=app.clone();tauri::async_runtime::spawn(async move{
+                            let state=app.state::<ClientState>();let _=stop_local_host(state.inner()).await;
+                        });
+                    }
                     "quit" => {
-                        app.exit(0);
+                        let app=app.clone();tauri::async_runtime::spawn(async move{
+                            {let state=app.state::<ClientState>();let _=stop_local_host(state.inner()).await;}
+                            app.exit(0);
+                        });
                     }
                     _ => {}
                 });
@@ -399,6 +358,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_host_info,
+            get_local_host_status,
             start_host_agent,
             stop_host_agent,
             update_access_password,
@@ -416,4 +376,18 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running UULink client");
+}
+
+#[cfg(test)]
+mod consent_tests{
+    use super::*;
+    #[test]fn service_origin_requires_tls_except_loopback(){
+        for value in ["https://desk.example.com","https://desk.example.com:9527/","http://127.0.0.1:9527","http://localhost:9527"]{assert!(trusted_server_url(value),"{value}");}
+        for value in ["http://desk.example.com","http://192.168.1.2:9527","https://name:password@desk.example.com","https://desk.example.com/api","https://desk.example.com/?token=example","file:///tmp/example"]{assert!(!trusted_server_url(value),"{value}");}
+    }
+    #[test]fn local_identity_does_not_serialize_bearer(){
+        let identity=LocalIdentity{device_id:"12345678".into(),access_password:String::new(),server_url:"https://desk.example.com".into(),token:"synthetic-test-token".into()};
+        let serialized=serde_json::to_string(&identity).unwrap();
+        assert!(!serialized.contains("synthetic-test-token"));assert!(!serialized.contains("\"token\""));
+    }
 }

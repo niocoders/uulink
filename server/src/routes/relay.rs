@@ -9,6 +9,7 @@ use axum::{
         Path, Query, State,
     },
     response::IntoResponse,
+    http::{HeaderMap,header},
 };
 use chrono::Utc;
 use dashmap::DashMap;
@@ -42,8 +43,10 @@ pub async fn ws_host(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Path(device_id): Path<String>,
-    Query(q): Query<HostQuery>,
+    Query(mut q): Query<HostQuery>,
+    headers:HeaderMap,
 ) -> impl IntoResponse {
+    if let Some(token)=headers.get(header::AUTHORIZATION).and_then(|h|h.to_str().ok()).and_then(|h|h.strip_prefix("Bearer ")){q.token=token.to_owned();}
     ws.on_upgrade(move |socket| handle_host_socket(socket, state, device_id, q))
 }
 

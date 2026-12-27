@@ -14,9 +14,9 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use tauri::AppHandle;
+use tauri::{AppHandle,Manager};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::{Message,client::IntoClientRequest,http::header::AUTHORIZATION}};
 
 #[derive(Clone)]
 struct HostOutput(QueueSender<Message,Vec<u8>>);
@@ -33,7 +33,6 @@ pub struct HostAgentConfig {
     pub hostname: String,
     pub os: String,
     pub token: String,
-    pub access_password: String,
 }
 
 fn http_to_ws(base: &str) -> String {
@@ -47,31 +46,30 @@ fn http_to_ws(base: &str) -> String {
     }
 }
 
+fn tray_status(app:&AppHandle,label:&str){if let Some(tray)=app.tray_by_id("uulink-main"){let _=tray.set_tooltip(Some(label));}}
+
 pub async fn run_host_agent(
     app: AppHandle,
     cfg: HostAgentConfig,
     stop_flag: Arc<AtomicBool>,
     privacy_state: Arc<AtomicBool>,
     active_viewers: Arc<AtomicUsize>,
+    connected:Arc<AtomicBool>,
 ) {
     let ws_base = http_to_ws(&cfg.server_url);
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let ws_url = format!(
-            "{}/ws/host/{}?name={}&os={}&password={}&token={}",
-            ws_base,
-            urlencoding::encode(&cfg.device_id),
-            urlencoding::encode(&cfg.hostname),
-            urlencoding::encode(&cfg.os),
-            urlencoding::encode(&cfg.access_password),
-            urlencoding::encode(&cfg.token),
-        );
-
-        let Ok((ws_stream, _)) = connect_async(&ws_url).await else {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            continue;
+        connected.store(false,Ordering::Relaxed);
+        tray_status(&app,"UULink · 本机已允许被控，正在连接");
+        let ws_url=format!("{}/ws/host/{}?name={}&os={}",ws_base,urlencoding::encode(&cfg.device_id),urlencoding::encode(&cfg.hostname),urlencoding::encode(&cfg.os));
+        // Native clients can authenticate without putting bearer credentials in query strings.
+        let Ok(mut request)=ws_url.into_client_request() else{break;};
+        let Ok(value)=format!("Bearer {}",cfg.token).parse() else{break;};
+        request.headers_mut().insert(AUTHORIZATION,value);
+        let Ok(Ok((ws_stream,_)))=tokio::time::timeout(Duration::from_secs(8),connect_async(request)).await else{
+            tokio::time::sleep(Duration::from_secs(2)).await;continue
         };
-
+        if stop_flag.load(Ordering::Relaxed){break;}
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
         let (reliable, mut out_rx) = crate::realtime_queue::queue();
         let out_tx=HostOutput(reliable);
@@ -81,6 +79,7 @@ pub async fn run_host_agent(
         let _ = out_tx.send(Message::Text(
             json!({ "type": "monitors", "monitors": monitors }).to_string(),
         ));
+        let _=out_tx.send(Message::Text(json!({"type":"ping","ts":0}).to_string()));
 
         let viewer_count = active_viewers.clone();
         viewer_count.store(0, Ordering::Relaxed);
@@ -258,12 +257,18 @@ pub async fn run_host_agent(
                                 });
                             }
                         }
+                        "pong" if forced_vid.is_empty()&&viewer_id.is_empty() => {
+                            if !connected.swap(true,Ordering::Relaxed){tray_status(&app,"UULink · 已连接，等待所属账号远控");}
+                        }
                         "viewer_joined" | "viewer_left" => {
                             let cnt = val
                                 .get("viewer_count")
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(0) as usize;
-                            viewer_count.store(cnt, Ordering::Relaxed);
+                            let previous=viewer_count.swap(cnt, Ordering::Relaxed);
+                            connected.store(true,Ordering::Relaxed);
+                            tray_status(&app,&if cnt>0{format!("UULink · 正在被控（{cnt} 个会话），可暂停")}else{"UULink · 已连接，等待远控".into()});
+                            if previous==0&&cnt>0{if let Some(window)=app.get_webview_window("main"){let _=window.show();let _=window.set_focus();}}
                             if mtype == "viewer_left" && !viewer_id.is_empty() {
                                 let p2p_c = p2p.clone();
                                 let vid_c = viewer_id.clone();
@@ -277,6 +282,7 @@ pub async fn run_host_agent(
                             }
                         }
                             "stream_policy" if forced_vid.is_empty() && viewer_id.is_empty() => {
+                                if !connected.swap(true,Ordering::Relaxed){tray_status(&app,"UULink · 已连接，等待所属账号远控");}
                                 if let Some(raw)=val.get("policy"){
                                     if let Ok(policy)=serde_json::from_value::<StreamPolicy>(raw.clone()){
                                         let policy=policy.normalized();
@@ -341,11 +347,8 @@ pub async fn run_host_agent(
                                 let _ = tokio::task::spawn_blocking(move || handle_key_combo(&keys)).await;
                             }
                             "privacy_screen" => {
-                                let enabled =
-                                    val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                                if set_privacy_curtain(&app, enabled).is_ok() {
-                                    privacy_state.store(enabled, Ordering::Relaxed);
-                                }
+                                // A WebView overlay is not a true privacy display and must not obscure the local user.
+                                let _=out_tx.send(Message::Text(json!({"type":"privacy_status","viewer_id":viewer_id,"enabled":false,"supported":false}).to_string()));
                             }
                             "clipboard_set" => {
                                 if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
@@ -484,9 +487,12 @@ pub async fn run_host_agent(
         p2p.close_all().await;
         if privacy_state.swap(false, Ordering::Relaxed) { let _ = set_privacy_curtain(&app, false); }
         active_viewers.store(0, Ordering::Relaxed);
+        connected.store(false,Ordering::Relaxed);
 
         if !stop_flag.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
+    connected.store(false,Ordering::Relaxed);active_viewers.store(0,Ordering::Relaxed);
+    tray_status(&app,"UULink · 本机被控已暂停");
 }

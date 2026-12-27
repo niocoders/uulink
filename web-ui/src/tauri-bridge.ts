@@ -17,7 +17,11 @@ export interface HostInfo {
   rdp_enabled: boolean;
   agent_running: boolean;
   privacy_active: boolean;
+  agent_connected: boolean;
+  active_viewers: number;
 }
+
+export interface LocalHostStatus {running:boolean;connected:boolean;stopping:boolean;active_viewers:number}
 
 export interface UpdateStatus {
   current_version: string;
@@ -54,9 +58,15 @@ export const desktopBridge = {
     serverUrl: string;
     token: string;
     accessPassword: string;
+    confirmed: boolean;
   }): Promise<void> {
     if (!isTauriEnv()) return;
     await tauriInvoke('start_host_agent', params);
+  },
+
+  async getLocalHostStatus(): Promise<LocalHostStatus | null> {
+    if(!isTauriEnv())return null;
+    return tauriInvoke<LocalHostStatus>('get_local_host_status');
   },
 
   async stopHostAgent(): Promise<void> {

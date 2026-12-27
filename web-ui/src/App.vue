@@ -114,6 +114,13 @@
       </div>
     </header>
 
+    <div v-if="isDesktop && localHost?.running" class="host-visible" :class="{active:localHost.active_viewers>0}" role="status">
+      <span><strong>{{localHost.stopping?'正在暂停被控':localHost.active_viewers>0?'本机正在被远程控制':localHost.connected?'本机已允许所属账号控制':'被控已开启，正在连接服务器'}}</strong>
+        <span v-if="localHost.active_viewers>0"> · {{localHost.active_viewers}} 个会话</span>
+      </span>
+      <button class="btn btn-sm" :disabled="localHost.stopping" @click="pauseLocalHost">暂停被控 / 结束连接</button>
+    </div>
+
     <!-- 仅在浏览器打开尚未初始化的新服务端时弹出安装向导 -->
     <div
       v-if="needSetupWizard"
@@ -417,7 +424,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
 import {
   apiRequest,
   formatDeviceCode,
@@ -427,7 +434,7 @@ import {
   type SetupStatus,
   type UserInfo,
 } from './api';
-import { desktopBridge } from './tauri-bridge';
+import { desktopBridge, type LocalHostStatus } from './tauri-bridge';
 import AdminSettingsView from './views/AdminSettingsView.vue';
 import AuthView from './views/AuthView.vue';
 import DashboardView from './views/DashboardView.vue';
@@ -504,16 +511,10 @@ function handleUserBoxClick() {
   }
 }
 
-async function ensureDesktopHostStarted() {
-  if (!isDesktop || !getToken()) return;
-  try {
-    await desktopBridge.startHostAgent({
-      serverUrl: getServerBaseUrl(), token: getToken(), accessPassword: '',
-    });
-  } catch {
-    // ignore
-  }
-}
+const localHost=ref<LocalHostStatus|null>(null);
+let localHostTimer:number|undefined;
+async function readLocalHost(){if(isDesktop)localHost.value=await desktopBridge.getLocalHostStatus().catch(()=>null);}
+async function pauseLocalHost(){try{await desktopBridge.stopHostAgent();showToast('已暂停本机被控服务');}catch(e){showToast(String(e));}finally{await readLocalHost();}}
 
 async function bootstrap() {
   try {
@@ -530,6 +531,7 @@ async function bootstrap() {
     }
     needSetupWizard.value = false;
 
+    if (!getToken()){currentUser.value=null;if(activeTab.value==='admin')activeTab.value='remote';}
     if (getToken()) {
       try {
         currentUser.value = await apiRequest<UserInfo>('/api/auth/me');
@@ -540,12 +542,9 @@ async function bootstrap() {
       }
     }
     if (currentUser.value?.role === 'admin') activeTab.value = 'admin';
-    await ensureDesktopHostStarted();
   } catch {
     serverConnected.value = false;
     needSetupWizard.value = false;
-    // 即使启动瞬间网络未就绪，也默认开启后台被控协程持续自动重连
-    await ensureDesktopHostStarted();
   }
 }
 
@@ -556,7 +555,6 @@ async function onSetupCompleted(payload: { user: UserInfo; brandName: string }) 
   if (payload.user.role === 'admin') activeTab.value = 'admin';
   brandName.value = payload.brandName;
   showToast('服务端初始化成功！');
-  await ensureDesktopHostStarted();
 }
 
 async function onAuthenticated(user: UserInfo) {
@@ -564,7 +562,6 @@ async function onAuthenticated(user: UserInfo) {
   if (user.role === 'admin') activeTab.value = 'admin';
   showAuthModal.value = false;
   showToast(`已登录账号：${user.username}`);
-  await ensureDesktopHostStarted();
 }
 
 async function logout() {
@@ -624,10 +621,12 @@ function copyCmd() {
   showToast('已复制 mstsc 连接命令');
 }
 
-onMounted(bootstrap);
+onMounted(()=>{void bootstrap();if(isDesktop){void readLocalHost();localHostTimer=window.setInterval(readLocalHost,750);}});
+onUnmounted(()=>{if(localHostTimer)clearInterval(localHostTimer);});
 </script>
 
 <style scoped>
+.host-visible{display:flex;align-items:center;justify-content:space-between;padding:8px 18px;background:#fff4dc;color:#815a08;font-size:13px;gap:12px;flex-shrink:0}.host-visible.active{background:#ffe5dd;color:#923118}.host-visible .btn{white-space:nowrap}
 .uu-shell {
   width: 100vw;
   height: 100vh;

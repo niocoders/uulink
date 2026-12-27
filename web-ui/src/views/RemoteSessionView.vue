@@ -70,10 +70,10 @@
 
         <button
           class="hud-action"
-          :class="{ on: privacyOn }"
-          @click="togglePrivacy"
+          disabled
+          title="真正的系统级显示隔离尚未支持"
         >
-          {{ privacyOn ? '隐私屏已开' : '隐私屏' }}
+          隐私屏（暂不可用）
         </button>
 
         <button
@@ -308,7 +308,6 @@ const hudCollapsed = ref(false);
 const showShortcuts = ref(false);
 const showFiles = ref(Boolean(props.openFiles));
 const isFullscreen = ref(false);
-const privacyOn = ref(false);
 
 const monitors = ref<MonitorItem[]>([]);
 const currentMonitor = ref(0);
@@ -608,12 +607,6 @@ function pushQualityConfig() {
     quality: Math.min(cfg.quality,streamPolicy.value.max_quality),
     scale: cfg.scale,
   });
-}
-
-function togglePrivacy() {
-  privacyOn.value = !privacyOn.value;
-  sendJson({ type: 'privacy_screen', enabled: privacyOn.value });
-  emit('toast', privacyOn.value ? '已开启被控端隐私屏' : '已关闭被控端隐私屏');
 }
 
 async function syncClipboard() {

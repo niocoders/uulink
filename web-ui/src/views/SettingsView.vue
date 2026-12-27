@@ -143,7 +143,7 @@
         <div class="s-head">
           <div>
             <h2>安全与被控设置</h2>
-            <p>管理本机无人值守验证码、被控服务开关及 Windows 原生远程桌面 (3389)</p>
+            <p>本机授权、连接状态和 Windows 原生远程桌面 (3389)</p>
           </div>
         </div>
 
@@ -151,14 +151,14 @@
           <div class="kv-row">
             <div>
               <div class="kv-title">允许远程控制本设备</div>
-              <div class="kv-desc">开启后本机保持在线心跳，支持通过网页或客户端随时发起远控</div>
+              <div class="kv-desc">仅本次应用运行；开启后当前所属账号可连接，开始远控时显示提示，退出或暂停即停止。</div>
             </div>
             <button
               class="btn"
               :class="hostInfo.agent_running ? 'btn-danger' : 'btn-primary'"
               @click="toggleHostService"
             >
-              {{ hostInfo.agent_running ? '暂停被控服务' : '启动被控服务' }}
+              {{ hostInfo.agent_running ? '暂停被控服务' : '明确开启本机被控' }}
             </button>
           </div>
 
@@ -185,16 +185,8 @@
           </div>
 
           <div class="kv-row">
-            <div>
-              <div class="kv-title">隐私屏（黑屏防窥模式）</div>
-              <div class="kv-desc">远控办公时遮蔽本机物理显示器画面，防止他人旁观</div>
-            </div>
-            <button
-              class="btn"
-              @click="togglePrivacy"
-            >
-              {{ hostInfo.privacy_active ? '关闭隐私屏' : '测试开启隐私屏' }}
-            </button>
+            <div><div class="kv-title">隐私屏</div><div class="kv-desc">真正的系统级显示隔离尚未验收；不使用普通遮罩隐藏本机远控。</div></div>
+            <button class="btn" disabled>暂未支持</button>
           </div>
         </template>
 
@@ -421,18 +413,26 @@ async function saveAndApplyServer() {
     emit('toast', '请输入有效的服务器地址');
     return;
   }
+  if (normalized!==getServerBaseUrl() && !(await stopHostBeforeSwitch())) return;
   serverInput.value = normalized;
   await testConnection();
   setServerBaseUrl(normalized);
   activeServerUrl.value = getServerBaseUrl();
   hasCustom.value = hasCustomServer();
 
-  // 交由 App.vue 的 bootstrap() 统一校验并重启一次后台被控协程，避免重复重连
-  emit('toast', `服务器地址已保存为 ${activeServerUrl.value}`);
+  emit('toast', `服务器地址已保存为 ${activeServerUrl.value}；切换服务器后需重新登录并授权被控`);
   emit('server-saved');
 }
 
+async function stopHostBeforeSwitch(){
+  if(!isDesktop)return true;
+  const status=await desktopBridge.getLocalHostStatus().catch(()=>null);
+  if(!status?.running)return true;
+  if(!window.confirm('切换服务器将暂停本机被控并结束现有连接，继续？'))return false;
+  try{await desktopBridge.stopHostAgent();return true;}catch(e){emit('toast',String(e));return false;}
+}
 async function resetServerDefault() {
+  if(getServerBaseUrl()!==getDefaultServerUrl()&&!(await stopHostBeforeSwitch()))return;
   setServerBaseUrl('');
   serverInput.value = getDefaultServerUrl();
   activeServerUrl.value = getServerBaseUrl();
@@ -444,27 +444,19 @@ async function resetServerDefault() {
 
 async function toggleHostService() {
   if (!hostInfo.value) return;
-  if (hostInfo.value.agent_running) {
-    await desktopBridge.stopHostAgent();
-    emit('toast', '已暂停本机被控服务');
-  } else {
-    await desktopBridge.startHostAgent({
-      serverUrl: getServerBaseUrl(),
-      token: getToken(),
-      accessPassword: hostInfo.value.access_password,
-    });
-    emit('toast', '已启动本机被控服务');
-  }
-  await refreshHost();
-}
-
-async function saveAccessPwd() {
-  await desktopBridge.updateAccessPassword(newAccessPwd.value.trim());
-  await refreshHost();
-  emit('toast', '本机访问验证码已更新');
+  try{
+    if (hostInfo.value.agent_running) {await desktopBridge.stopHostAgent();emit('toast','已暂停本机被控服务');}
+    else{
+      if(!getToken()){emit('toast','请先登录设备所属账号');return;}
+      if(!window.confirm('允许当前账号在本次应用运行期间控制本机？远控开始时会显示本机提示。关闭至托盘仍保持授权，可随时暂停或完全退出。'))return;
+      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true});
+      emit('toast','已授权本机被控，正在连接服务器');
+    }
+  }catch(e){emit('toast',String(e));}finally{await refreshHost();}
 }
 
 async function enableRdp() {
+  if(!window.confirm('开启 Windows 自带 RDP 服务？仅在你管理的可信内网使用，并确认系统登录密码及防火墙。'))return;
   try {
     const msg = await desktopBridge.enableWindowsRdp();
     emit('toast', msg);
@@ -472,12 +464,6 @@ async function enableRdp() {
   } catch (e: any) {
     emit('toast', e.message || '开启失败，请右键以管理员身份运行客户端');
   }
-}
-
-async function togglePrivacy() {
-  if (!hostInfo.value) return;
-  await desktopBridge.setPrivacyScreen(!hostInfo.value.privacy_active);
-  await refreshHost();
 }
 
 function selectPreset(key: string) {

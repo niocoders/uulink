@@ -29,18 +29,16 @@
           <span
             v-if="isDesktop && hostInfo"
             class="badge"
-            :class="serverConnected && hostInfo.agent_running ? 'badge-online' : 'badge-offline'"
+            :class="hostInfo.agent_connected ? 'badge-online' : 'badge-offline'"
           >
             <span
               class="dot"
-              :class="serverConnected && hostInfo.agent_running ? 'dot-green' : 'dot-gray'"
+              :class="hostInfo.agent_connected ? 'dot-green' : 'dot-gray'"
             ></span>
             {{
-              !serverConnected
-                ? '待连接服务器'
-                : hostInfo.agent_running
-                  ? '允许被控中'
-                  : '被控已暂停'
+              hostInfo.active_viewers>0 ? '正在被控'
+                : hostInfo.agent_connected ? '允许被控中'
+                : hostInfo.agent_running ? '被控连接中' : '被控已暂停'
             }}
           </span>
           <span
@@ -87,6 +85,7 @@
             <div class="cred-row">仅设备所属账号可控制</div>
           </div>
           <div class="local-foot">
+            <button class="btn btn-sm" :class="hostInfo.agent_running?'btn-danger':'btn-primary'" @click="toggleLocalHost">{{hostInfo.agent_running?'暂停本机被控':'开启本机被控'}}</button>
             <button
               class="btn btn-sm"
               @click="copyInvite"
@@ -279,6 +278,7 @@ import {
   formatDeviceCode,
   getRecent,
   getServerBaseUrl,
+  getToken,
   LS_DEFAULT_PRESET,
   removeRecent,
   type RecentItem,
@@ -302,13 +302,14 @@ const hidePwd = ref(true);
 const remoteCode = ref('');
 const remotePwd = ref('');
 const recentList = ref<RecentItem[]>(getRecent());
-const activePreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
+const activePreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'server_default');
 const serverUrl = computed(() => getServerBaseUrl());
 
 const presets = [
-  { key: 'office444', label: '办公真彩 4:4:4' },
-  { key: 'uhd4k', label: '4K 60帧超清' },
-  { key: 'esports144', label: '144Hz 极速高刷' },
+  { key: 'server_default', label: '服务端默认' },
+  { key: 'office444', label: '办公高画质' },
+  { key: 'uhd4k', label: '原始分辨率' },
+  { key: 'esports144', label: '高帧率目标' },
   { key: 'eco', label: '弱网流畅' },
 ];
 
@@ -338,7 +339,20 @@ async function regeneratePwd() {
   emit('toast', '已生成新验证码');
 }
 
+async function toggleLocalHost(){
+  if(!hostInfo.value)return;
+  try{
+    if(hostInfo.value.agent_running){await desktopBridge.stopHostAgent();emit('toast','已暂停本机被控');}
+    else{
+      if(!getToken()){emit('toast','请先登录设备所属账号');return;}
+      if(!window.confirm('允许当前账号在本次应用运行期间控制本机？远控开始时会显示本机提示，可随时暂停或完全退出。'))return;
+      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true});emit('toast','已授权本机被控，正在连接');
+    }
+  }catch(e){emit('toast',String(e));}finally{await refreshLocalHost();}
+}
+
 async function enableLocalRdp() {
+  if(!window.confirm('开启 Windows 自带 RDP 服务？请仅在可信内网使用，并检查防火墙。'))return;
   try {
     const msg = await desktopBridge.enableWindowsRdp();
     emit('toast', msg);
