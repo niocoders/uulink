@@ -539,6 +539,8 @@ async function bootstrap() {
   } catch {
     serverConnected.value = false;
     needSetupWizard.value = false;
+    // 即使启动瞬间网络未就绪，也默认开启后台被控协程持续自动重连
+    await ensureDesktopHostStarted();
   }
 }
 

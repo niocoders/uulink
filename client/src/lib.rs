@@ -29,6 +29,10 @@ use tauri::{
 struct LocalIdentity {
     device_id: String,
     access_password: String,
+    #[serde(default)]
+    server_url: String,
+    #[serde(default)]
+    token: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -81,6 +85,8 @@ fn load_or_create_identity() -> LocalIdentity {
     let id = LocalIdentity {
         device_id,
         access_password,
+        server_url: String::new(),
+        token: String::new(),
     };
     save_identity(&id);
     id
@@ -138,6 +144,18 @@ async fn start_host_agent(
     token: String,
     access_password: String,
 ) -> Result<(), String> {
+    // 如果被控服务已在运行且连接参数完全一致，则无需重复断开重连
+    let already_same = {
+        let guard = state.identity.lock().map_err(|_| "锁异常".to_string())?;
+        state.agent_running.load(Ordering::Relaxed)
+            && guard.server_url == server_url
+            && guard.token == token
+            && (access_password.is_empty() || guard.access_password == access_password)
+    };
+    if already_same {
+        return Ok(());
+    }
+
     // 先停旧实例
     if let Ok(mut guard) = state.agent_stop.lock() {
         if let Some(old_stop) = guard.take() {
@@ -149,8 +167,10 @@ async fn start_host_agent(
         let mut guard = state.identity.lock().map_err(|_| "锁异常".to_string())?;
         if !access_password.is_empty() {
             guard.access_password = access_password.clone();
-            save_identity(&guard);
         }
+        guard.server_url = server_url.clone();
+        guard.token = token.clone();
+        save_identity(&guard);
         guard.clone()
     };
 
@@ -284,15 +304,25 @@ fn window_close(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let identity = load_or_create_identity();
+    let startup_identity = identity.clone();
     let active_viewers = Arc::new(AtomicUsize::new(0));
     let updater = Arc::new(UpdaterState::new());
     let bg_viewers = active_viewers.clone();
     let bg_updater = updater.clone();
+    let agent_running = Arc::new(AtomicBool::new(false));
+    let agent_stop: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+    let privacy_active = Arc::new(AtomicBool::new(false));
+
+    let boot_running = agent_running.clone();
+    let boot_privacy = privacy_active.clone();
+    let boot_viewers = active_viewers.clone();
+    let boot_updater = updater.clone();
+
     let state = ClientState {
         identity: Mutex::new(identity),
-        agent_running: Arc::new(AtomicBool::new(false)),
-        agent_stop: Mutex::new(None),
-        privacy_active: Arc::new(AtomicBool::new(false)),
+        agent_running,
+        agent_stop,
+        privacy_active,
         active_viewers,
         updater,
     };
@@ -300,6 +330,32 @@ pub fn run() {
     tauri::Builder::default()
         .manage(state)
         .setup(move |app| {
+            // 软件打开后默认立即启动后台被控服务（若已保存服务器地址）
+            if !startup_identity.server_url.trim().is_empty() {
+                boot_updater.set_server_url(&startup_identity.server_url);
+                let stop_flag = Arc::new(AtomicBool::new(false));
+                if let Ok(mut g) = app.state::<ClientState>().agent_stop.lock() {
+                    *g = Some(stop_flag.clone());
+                }
+                boot_running.store(true, Ordering::Relaxed);
+                let host = hostname::get()
+                    .map(|h| h.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "MyPC".to_string());
+                let cfg = HostAgentConfig {
+                    server_url: startup_identity.server_url.clone(),
+                    device_id: startup_identity.device_id.clone(),
+                    hostname: host,
+                    os: os_label(),
+                    token: startup_identity.token.clone(),
+                    access_password: startup_identity.access_password.clone(),
+                };
+                let app_for_agent = app.handle().clone();
+                let running_for_agent = boot_running.clone();
+                tauri::async_runtime::spawn(async move {
+                    run_host_agent(app_for_agent, cfg, stop_flag, boot_privacy, boot_viewers).await;
+                    running_for_agent.store(false, Ordering::Relaxed);
+                });
+            }
             spawn_background_updater(app.handle().clone(), bg_updater, bg_viewers);
             let show_item = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "完全退出 UULink", true, None::<&str>)?;
