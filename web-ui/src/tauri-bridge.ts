@@ -1,0 +1,95 @@
+// Tauri v2 原生桥接层（在浏览器 Web 端自动降级为安全 no-op）
+
+export interface LocalMonitor {
+  id: number;
+  name: string;
+  width: number;
+  height: number;
+  is_primary: boolean;
+}
+
+export interface HostInfo {
+  device_id: string;
+  hostname: string;
+  os: string;
+  access_password: string;
+  monitors: LocalMonitor[];
+  rdp_enabled: boolean;
+  agent_running: boolean;
+  privacy_active: boolean;
+}
+
+export function isTauriEnv(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+async function tauriInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  const internals = (window as any).__TAURI_INTERNALS__;
+  if (!internals || typeof internals.invoke !== 'function') {
+    throw new Error('当前非桌面客户端环境');
+  }
+  return internals.invoke(cmd, args || {});
+}
+
+export const desktopBridge = {
+  isDesktop: isTauriEnv,
+
+  async getHostInfo(): Promise<HostInfo | null> {
+    if (!isTauriEnv()) return null;
+    return tauriInvoke<HostInfo>('get_host_info');
+  },
+
+  async startHostAgent(params: {
+    serverUrl: string;
+    token: string;
+    accessPassword: string;
+  }): Promise<void> {
+    if (!isTauriEnv()) return;
+    await tauriInvoke('start_host_agent', params);
+  },
+
+  async stopHostAgent(): Promise<void> {
+    if (!isTauriEnv()) return;
+    await tauriInvoke('stop_host_agent');
+  },
+
+  async updateAccessPassword(password: string): Promise<void> {
+    if (!isTauriEnv()) return;
+    await tauriInvoke('update_access_password', { password });
+  },
+
+  async setPrivacyScreen(enabled: boolean): Promise<boolean> {
+    if (!isTauriEnv()) return false;
+    return tauriInvoke<boolean>('set_privacy_screen', { enabled });
+  },
+
+  async checkRdpStatus(): Promise<boolean> {
+    if (!isTauriEnv()) return false;
+    return tauriInvoke<boolean>('check_rdp_status');
+  },
+
+  async enableWindowsRdp(): Promise<string> {
+    if (!isTauriEnv()) return '仅 Windows 桌面客户端支持';
+    return tauriInvoke<string>('enable_windows_rdp');
+  },
+
+  async launchMstsc(address: string): Promise<string> {
+    if (!isTauriEnv()) return '请点击下载 .rdp 文件后双击打开';
+    return tauriInvoke<string>('launch_mstsc', { address });
+  },
+
+  async minimizeWindow(): Promise<void> {
+    if (!isTauriEnv()) return;
+    await tauriInvoke('window_minimize');
+  },
+
+  async toggleMaximizeWindow(): Promise<void> {
+    if (!isTauriEnv()) return;
+    await tauriInvoke('window_toggle_maximize');
+  },
+
+  async closeWindow(): Promise<void> {
+    if (!isTauriEnv()) return;
+    await tauriInvoke('window_close');
+  },
+};

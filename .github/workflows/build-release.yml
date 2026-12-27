@@ -1,0 +1,181 @@
+name: Build & Release UULink (Server + Lightweight Tauri v2 Client)
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_url:
+        description: "可选：客户端预置的自建服务端地址（如 https://desk.example.com，留空可在客户端登录页填写）"
+        required: false
+        default: ""
+      release_tag:
+        description: "发布到 GitHub Releases 的版本号（如 v0.1.0；留空则仅上传构建产物）"
+        required: false
+        default: ""
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-server-linux:
+    name: Server (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build embedded Web UI
+        working-directory: web-ui
+        run: |
+          npm install
+          npm run build
+
+      - name: Run Rust unit tests & build release server
+        working-directory: server
+        run: |
+          cargo test
+          cargo build --release
+          cp target/release/uulink-server ../uulink-server-linux-x86_64
+          ls -lh ../uulink-server-linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-x86_64
+          path: uulink-server-linux-x86_64
+
+  build-server-windows:
+    name: Server (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build embedded Web UI
+        working-directory: web-ui
+        run: |
+          npm install
+          npm run build
+
+      - name: Build Windows release server
+        working-directory: server
+        run: |
+          cargo build --release
+          Copy-Item target\release\uulink-server.exe ..\uulink-server-windows-x86_64.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-windows-x86_64
+          path: uulink-server-windows-x86_64.exe
+
+  build-client-windows:
+    name: Client (Windows x64 Tauri v2)
+    runs-on: windows-latest
+    env:
+      VITE_SERVER_URL: ${{ inputs.server_url || vars.VITE_SERVER_URL || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Web UI dependencies & install Tauri CLI
+        shell: bash
+        run: |
+          npm --prefix web-ui install
+          cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Windows Tauri v2 installer
+        working-directory: client
+        shell: bash
+        run: |
+          cargo tauri build --bundles nsis,msi
+          mkdir -p ../win-artifacts
+          find target/release/bundle -type f \( -name "*.exe" -o -name "*.msi" \) -exec cp -v {} ../win-artifacts/ \;
+          ls -lh ../win-artifacts/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-windows-x64
+          path: win-artifacts/*
+
+  build-client-linux:
+    name: Client (Linux x64 Tauri v2)
+    runs-on: ubuntu-latest
+    env:
+      VITE_SERVER_URL: ${{ inputs.server_url || vars.VITE_SERVER_URL || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux GTK/WebKit & X11 build libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxdo-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libclang-dev
+
+      - name: Install Web UI dependencies & Tauri CLI
+        run: |
+          npm --prefix web-ui install
+          cargo install tauri-cli --version "^2" --locked
+
+      - name: Build Linux Tauri v2 package (.deb)
+        working-directory: client
+        run: |
+          cargo tauri build --bundles deb
+          mkdir -p ../linux-artifacts
+          find target/release/bundle -type f \( -name "*.deb" -o -name "*.AppImage" \) -exec cp -v {} ../linux-artifacts/ \;
+          ls -lh ../linux-artifacts/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: client-linux-x64
+          path: linux-artifacts/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-server-linux, build-server-windows, build-client-windows, build-client-linux]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Verify release files
+        run: |
+          if [ ! -d release-files ] || [ -z "$(ls -A release-files)" ]; then
+            echo "[ERROR] 无可发布产物" >&2
+            exit 1
+          fi
+          ls -lh release-files/
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.release_tag || github.ref_name }}
+          name: "UULink ${{ inputs.release_tag || github.ref_name }}"
+          generate_release_notes: true
+          files: release-files/*

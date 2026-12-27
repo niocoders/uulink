@@ -1,0 +1,14 @@
+services:
+  uulink-server:
+    build: .
+    container_name: uulink-server
+    restart: unless-stopped
+    ports:
+      - "9527:9527"
+      # Windows MSTSC (RDP) 穿透隧道端口段（按需开放）
+      - "13389-13409:13389-13409"
+    environment:
+      - UULINK_BIND=0.0.0.0:9527
+      - UULINK_CONFIG=/app/data/config.toml
+    volumes:
+      - ./data:/app/data

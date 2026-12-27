@@ -1,0 +1,19 @@
+# Rust
+target/
+**/target/
+
+# Node / Web UI build output
+node_modules/
+web-ui/dist/
+
+# Runtime data & secrets
+data/
+*.db
+*.db-wal
+*.db-shm
+config.toml
+.env
+
+# OS
+.DS_Store
+Thumbs.db

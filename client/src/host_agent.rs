@@ -1,0 +1,377 @@
+use crate::capture::{capture_jpeg, list_monitors};
+use crate::files::{list_dir, read_file_b64, write_file_b64};
+use crate::input::{handle_key, handle_key_combo, handle_mouse_button, handle_mouse_move, handle_mouse_wheel};
+use crate::privacy::set_privacy_curtain;
+use crate::rdp::bridge_rdp_stream;
+use arboard::Clipboard;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
+    Arc,
+};
+use std::time::Duration;
+use tauri::AppHandle;
+use tokio::sync::mpsc;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+pub struct HostAgentConfig {
+    pub server_url: String,
+    pub device_id: String,
+    pub hostname: String,
+    pub os: String,
+    pub token: String,
+    pub access_password: String,
+}
+
+fn http_to_ws(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        format!("ws://{trimmed}")
+    }
+}
+
+pub async fn run_host_agent(
+    app: AppHandle,
+    cfg: HostAgentConfig,
+    stop_flag: Arc<AtomicBool>,
+    privacy_state: Arc<AtomicBool>,
+) {
+    let ws_base = http_to_ws(&cfg.server_url);
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        let ws_url = format!(
+            "{}/ws/host/{}?name={}&os={}&password={}&token={}",
+            ws_base,
+            urlencoding::encode(&cfg.device_id),
+            urlencoding::encode(&cfg.hostname),
+            urlencoding::encode(&cfg.os),
+            urlencoding::encode(&cfg.access_password),
+            urlencoding::encode(&cfg.token),
+        );
+
+        let Ok((ws_stream, _)) = connect_async(&ws_url).await else {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        };
+
+        let (mut ws_tx, mut ws_rx) = ws_stream.split();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+
+        // 上报显示器列表
+        let monitors = list_monitors();
+        let _ = out_tx.send(Message::Text(
+            json!({ "type": "monitors", "monitors": monitors }).to_string(),
+        ));
+
+        let viewer_count = Arc::new(AtomicUsize::new(0));
+        let target_monitor = Arc::new(AtomicUsize::new(0));
+        let target_fps = Arc::new(AtomicU32::new(60));
+        let target_quality = Arc::new(AtomicU8::new(82));
+        let target_scale_pct = Arc::new(AtomicU8::new(100));
+
+        // 发送协程
+        let stop_send = stop_flag.clone();
+        let send_task = tokio::spawn(async move {
+            while !stop_send.load(Ordering::Relaxed) {
+                match tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
+                    Ok(Some(msg)) => {
+                        if ws_tx.send(msg).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {}
+                }
+            }
+        });
+
+        // 实时低延迟屏幕抓帧推流协程（仅在有控制端接入时抓帧，空闲 0% CPU！）
+        let vc_stream = viewer_count.clone();
+        let mon_stream = target_monitor.clone();
+        let fps_stream = target_fps.clone();
+        let qual_stream = target_quality.clone();
+        let scale_stream = target_scale_pct.clone();
+        let stop_stream = stop_flag.clone();
+        let tx_stream = out_tx.clone();
+
+        let stream_task = tokio::spawn(async move {
+            while !stop_stream.load(Ordering::Relaxed) {
+                if vc_stream.load(Ordering::Relaxed) == 0 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    continue;
+                }
+                let mon = mon_stream.load(Ordering::Relaxed);
+                let fps = fps_stream.load(Ordering::Relaxed).clamp(10, 120);
+                let qual = qual_stream.load(Ordering::Relaxed);
+                let scale = (scale_stream.load(Ordering::Relaxed) as f32) / 100.0;
+
+                let frame_res = tokio::task::spawn_blocking(move || capture_jpeg(mon, qual, scale))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok());
+
+                if let Some(jpeg) = frame_res {
+                    if tx_stream.send(Message::Binary(jpeg)).is_err() {
+                        break;
+                    }
+                }
+                let interval_ms = (1000 / fps).max(8) as u64;
+                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+            }
+        });
+
+        // 心跳保活协程
+        let stop_hb = stop_flag.clone();
+        let tx_hb = out_tx.clone();
+        let hb_task = tokio::spawn(async move {
+            while !stop_hb.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_secs(15)).await;
+                if tx_hb
+                    .send(Message::Text(json!({ "type": "ping", "ts": 0 }).to_string()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        // 接收并执行来自控制端的全部高优先级指令
+        while !stop_flag.load(Ordering::Relaxed) {
+            let next_msg = tokio::time::timeout(Duration::from_millis(500), ws_rx.next()).await;
+            match next_msg {
+                Ok(Some(Ok(Message::Text(txt)))) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                        let mtype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        let viewer_id = val
+                            .get("viewer_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+
+                        match mtype {
+                            "viewer_joined" | "viewer_left" => {
+                                let cnt = val
+                                    .get("viewer_count")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0) as usize;
+                                viewer_count.store(cnt, Ordering::Relaxed);
+                                if cnt == 0 && privacy_state.load(Ordering::Relaxed) {
+                                    let _ = set_privacy_curtain(&app, false);
+                                    privacy_state.store(false, Ordering::Relaxed);
+                                }
+                            }
+                            "stream_config" => {
+                                if let Some(m) = val.get("monitor").and_then(|v| v.as_u64()) {
+                                    target_monitor.store(m as usize, Ordering::Relaxed);
+                                }
+                                if let Some(f) = val.get("fps").and_then(|v| v.as_u64()) {
+                                    target_fps.store(f as u32, Ordering::Relaxed);
+                                }
+                                if let Some(q) = val.get("quality").and_then(|v| v.as_u64()) {
+                                    target_quality.store(q as u8, Ordering::Relaxed);
+                                }
+                                if let Some(s) = val.get("scale").and_then(|v| v.as_f64()) {
+                                    target_scale_pct
+                                        .store((s * 100.0).clamp(30.0, 100.0) as u8, Ordering::Relaxed);
+                                }
+                            }
+                            "mouse_move" => {
+                                let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let m = val.get("monitor").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                tokio::task::spawn_blocking(move || handle_mouse_move(x, y, m));
+                            }
+                            "mouse_down" | "mouse_up" => {
+                                let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                                let m = val.get("monitor").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                                let btn = val
+                                    .get("button")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("left")
+                                    .to_string();
+                                let down = mtype == "mouse_down";
+                                tokio::task::spawn_blocking(move || {
+                                    handle_mouse_button(x, y, m, &btn, down);
+                                });
+                            }
+                            "mouse_wheel" => {
+                                let dx = val.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                let dy = val.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+                                tokio::task::spawn_blocking(move || handle_mouse_wheel(dx, dy));
+                            }
+                            "key_down" | "key_up" => {
+                                let key = val
+                                    .get("key")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let down = mtype == "key_down";
+                                tokio::task::spawn_blocking(move || handle_key(&key, down));
+                            }
+                            "key_combo" => {
+                                let keys: Vec<String> = val
+                                    .get("keys")
+                                    .and_then(|v| v.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|x| x.as_str().map(String::from))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                tokio::task::spawn_blocking(move || handle_key_combo(&keys));
+                            }
+                            "privacy_screen" => {
+                                let enabled =
+                                    val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
+                                if set_privacy_curtain(&app, enabled).is_ok() {
+                                    privacy_state.store(enabled, Ordering::Relaxed);
+                                }
+                            }
+                            "clipboard_set" => {
+                                if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
+                                    let s = text.to_string();
+                                    tokio::task::spawn_blocking(move || {
+                                        if let Ok(mut cb) = Clipboard::new() {
+                                            let _ = cb.set_text(s);
+                                        }
+                                    });
+                                }
+                            }
+                            "clipboard_get" => {
+                                let tx_cb = out_tx.clone();
+                                let vid = viewer_id.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    if let Ok(mut cb) = Clipboard::new() {
+                                        if let Ok(text) = cb.get_text() {
+                                            let _ = tx_cb.send(Message::Text(
+                                                json!({
+                                                    "type": "clipboard_data",
+                                                    "viewer_id": vid,
+                                                    "text": text
+                                                })
+                                                .to_string(),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                            "file_list" => {
+                                let path = val
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(".")
+                                    .to_string();
+                                let tx_f = out_tx.clone();
+                                let vid = viewer_id.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let (resolved, items) = list_dir(&path);
+                                    let _ = tx_f.send(Message::Text(
+                                        json!({
+                                            "type": "file_list_res",
+                                            "viewer_id": vid,
+                                            "path": resolved,
+                                            "items": items
+                                        })
+                                        .to_string(),
+                                    ));
+                                });
+                            }
+                            "file_upload" => {
+                                let dir = val
+                                    .get("dir")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or(".")
+                                    .to_string();
+                                let name = val
+                                    .get("name")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let b64 = val
+                                    .get("content_base64")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let tx_f = out_tx.clone();
+                                let vid = viewer_id.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let res = write_file_b64(&dir, &name, &b64);
+                                    let msg = match res {
+                                        Ok(saved) => json!({
+                                            "type": "file_upload_res",
+                                            "viewer_id": vid,
+                                            "ok": true,
+                                            "path": saved
+                                        }),
+                                        Err(err) => json!({
+                                            "type": "file_upload_res",
+                                            "viewer_id": vid,
+                                            "ok": false,
+                                            "error": err
+                                        }),
+                                    };
+                                    let _ = tx_f.send(Message::Text(msg.to_string()));
+                                });
+                            }
+                            "file_download" => {
+                                let path = val
+                                    .get("path")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let tx_f = out_tx.clone();
+                                let vid = viewer_id.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    let msg = match read_file_b64(&path) {
+                                        Ok((name, b64)) => json!({
+                                            "type": "file_download_res",
+                                            "viewer_id": vid,
+                                            "ok": true,
+                                            "name": name,
+                                            "content_base64": b64
+                                        }),
+                                        Err(err) => json!({
+                                            "type": "file_download_res",
+                                            "viewer_id": vid,
+                                            "ok": false,
+                                            "error": err
+                                        }),
+                                    };
+                                    let _ = tx_f.send(Message::Text(msg.to_string()));
+                                });
+                            }
+                            "rdp_open" => {
+                                // Windows MSTSC (RDP 3389) 透明桥接！
+                                if let Some(conn_id) = val.get("conn_id").and_then(|v| v.as_str()) {
+                                    let port = val
+                                        .get("target_port")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(3389) as u16;
+                                    let bridge_url = format!("{ws_base}/ws/rdp/{conn_id}");
+                                    tokio::spawn(bridge_rdp_stream(bridge_url, port));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+                _ => {}
+            }
+        }
+
+        send_task.abort();
+        stream_task.abort();
+        hb_task.abort();
+
+        if !stop_flag.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    }
+}

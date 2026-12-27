@@ -1,0 +1,320 @@
+use crate::auth::decode_token;
+use crate::db::DeviceRecord;
+use crate::state::{AppState, MonitorInfo, OnlineHost};
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, Query, State,
+    },
+    response::IntoResponse,
+};
+use chrono::Utc;
+use dashmap::DashMap;
+use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+#[derive(Deserialize)]
+pub struct HostQuery {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+pub struct ControlQuery {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub password: String,
+}
+
+pub async fn ws_host(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+    Query(q): Query<HostQuery>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_host_socket(socket, state, device_id, q))
+}
+
+async fn handle_host_socket(
+    socket: WebSocket,
+    state: AppState,
+    device_id: String,
+    q: HostQuery,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let viewers = Arc::new(DashMap::new());
+
+    let host_name = if q.name.trim().is_empty() {
+        format!("PC-{}", &device_id.chars().take(6).collect::<String>())
+    } else {
+        q.name.trim().to_string()
+    };
+    let host_os = if q.os.trim().is_empty() {
+        "Windows".to_string()
+    } else {
+        q.os.trim().to_string()
+    };
+
+    let mut owner_id: Option<i64> = None;
+    if !q.token.trim().is_empty() {
+        let secret = state.config.read().await.jwt_secret.clone();
+        if let Ok(claims) = decode_token(q.token.trim(), &secret) {
+            owner_id = Some(claims.sub);
+        }
+    }
+
+    if let Ok(db) = state.require_db().await {
+        let _ = db.upsert_device(&DeviceRecord {
+            device_id: device_id.clone(),
+            owner_id,
+            name: host_name.clone(),
+            remark: String::new(),
+            os: host_os.clone(),
+            access_password: q.password.clone(),
+            monitors_json: "[]".to_string(),
+            last_ip: String::new(),
+            last_seen: Utc::now().to_rfc3339(),
+        });
+    }
+
+    state.hosts.insert(
+        device_id.clone(),
+        OnlineHost {
+            device_id: device_id.clone(),
+            name: host_name.clone(),
+            os: host_os.clone(),
+            monitors: Vec::new(),
+            tx: tx.clone(),
+            connected_at: Utc::now(),
+            viewers: viewers.clone(),
+        },
+    );
+
+    let send_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Binary(bin) => {
+                // 高速零解析转发视频帧到所有已连接控制端
+                for v in viewers.iter() {
+                    let _ = v.value().send(Message::Binary(bin.clone()));
+                }
+            }
+            Message::Text(txt) => {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    let msg_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if msg_type == "monitors" {
+                        if let Some(m_val) = val.get("monitors") {
+                            if let Ok(list) = serde_json::from_value::<Vec<MonitorInfo>>(m_val.clone()) {
+                                if let Some(mut entry) = state.hosts.get_mut(&device_id) {
+                                    entry.monitors = list.clone();
+                                }
+                                if let Ok(db) = state.require_db().await {
+                                    let _ = db.upsert_device(&DeviceRecord {
+                                        device_id: device_id.clone(),
+                                        owner_id,
+                                        name: host_name.clone(),
+                                        remark: String::new(),
+                                        os: host_os.clone(),
+                                        access_password: String::new(),
+                                        monitors_json: serde_json::to_string(&list)
+                                            .unwrap_or_else(|_| "[]".to_string()),
+                                        last_ip: String::new(),
+                                        last_seen: Utc::now().to_rfc3339(),
+                                    });
+                                }
+                            }
+                        }
+                    } else if msg_type == "ping" {
+                        let ts = val.get("ts").cloned().unwrap_or(json!(0));
+                        let _ = tx.send(Message::Text(
+                            json!({ "type": "pong", "ts": ts }).to_string(),
+                        ));
+                        continue;
+                    }
+                    // 定向或广播转发给控制端（文件列表、剪贴板、WebRTC 信令、隐私屏状态、统计数据）
+                    if let Some(target_viewer) = val.get("viewer_id").and_then(|v| v.as_str()) {
+                        if let Some(v_tx) = viewers.get(target_viewer) {
+                            let _ = v_tx.send(Message::Text(txt));
+                        }
+                    } else {
+                        for v in viewers.iter() {
+                            let _ = v.value().send(Message::Text(txt.clone()));
+                        }
+                    }
+                }
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    // 通知所有控制端主机离线
+    let offline_msg = json!({ "type": "host_offline", "device_id": device_id }).to_string();
+    for v in viewers.iter() {
+        let _ = v.value().send(Message::Text(offline_msg.clone()));
+    }
+    state.hosts.remove(&device_id);
+    send_task.abort();
+}
+
+pub async fn ws_control(
+    ws: WebSocketUpgrade,
+    State(state): State<AppState>,
+    Path(device_id): Path<String>,
+    Query(q): Query<ControlQuery>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_control_socket(socket, state, device_id, q))
+}
+
+async fn handle_control_socket(
+    socket: WebSocket,
+    state: AppState,
+    device_id: String,
+    q: ControlQuery,
+) {
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let Some(host_ref) = state.hosts.get(&device_id) else {
+        let _ = ws_tx
+            .send(Message::Text(
+                json!({ "type": "error", "message": "目标设备不在线" }).to_string(),
+            ))
+            .await;
+        return;
+    };
+    let host_tx = host_ref.tx.clone();
+    let host_viewers = host_ref.viewers.clone();
+    let host_monitors = host_ref.monitors.clone();
+    let host_name = host_ref.name.clone();
+    let host_os = host_ref.os.clone();
+    drop(host_ref);
+
+    // 鉴权：管理员 / 设备拥有者 / 正确访问密码
+    let mut allowed = false;
+    let dev_rec = state
+        .require_db()
+        .await
+        .ok()
+        .and_then(|db| db.get_device(&device_id).ok().flatten());
+
+    if !q.token.trim().is_empty() {
+        let secret = state.config.read().await.jwt_secret.clone();
+        if let Ok(claims) = decode_token(q.token.trim(), &secret) {
+            if claims.role == "admin"
+                || dev_rec.as_ref().and_then(|d| d.owner_id) == Some(claims.sub)
+            {
+                allowed = true;
+            }
+        }
+    }
+    if !allowed {
+        match &dev_rec {
+            Some(d) if d.access_password.is_empty() || d.access_password == q.password => {
+                allowed = true;
+            }
+            None => allowed = true,
+            _ => {}
+        }
+    }
+
+    if !allowed {
+        let _ = ws_tx
+            .send(Message::Text(
+                json!({ "type": "error", "message": "访问密码错误或无权限控制该设备" }).to_string(),
+            ))
+            .await;
+        return;
+    }
+
+    let viewer_id = Uuid::new_v4().to_string();
+    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    host_viewers.insert(viewer_id.clone(), tx.clone());
+
+    let ice_servers = state.config.read().await.ice_servers.clone();
+    let _ = tx.send(Message::Text(
+        json!({
+            "type": "session_ready",
+            "viewer_id": viewer_id,
+            "device_id": device_id,
+            "host_name": host_name,
+            "host_os": host_os,
+            "monitors": host_monitors,
+            "ice_servers": ice_servers
+        })
+        .to_string(),
+    ));
+
+    // 通知被控端启动实时推流
+    let _ = host_tx.send(Message::Text(
+        json!({
+            "type": "viewer_joined",
+            "viewer_id": viewer_id,
+            "viewer_count": host_viewers.len()
+        })
+        .to_string(),
+    ));
+
+    let send_task = tokio::spawn(async move {
+        while let Some(msg) = rx.recv().await {
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        match msg {
+            Message::Text(txt) => {
+                if let Ok(mut val) = serde_json::from_str::<Value>(&txt) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("ping") {
+                        let ts = val.get("ts").cloned().unwrap_or(json!(0));
+                        let _ = tx.send(Message::Text(
+                            json!({ "type": "pong", "ts": ts }).to_string(),
+                        ));
+                        continue;
+                    }
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("viewer_id".to_string(), json!(viewer_id));
+                    }
+                    let _ = host_tx.send(Message::Text(val.to_string()));
+                }
+            }
+            Message::Binary(bin) => {
+                // 文件上传分片等二进制流直接转发至主机
+                let _ = host_tx.send(Message::Binary(bin));
+            }
+            Message::Close(_) => break,
+            _ => {}
+        }
+    }
+
+    host_viewers.remove(&viewer_id);
+    let _ = host_tx.send(Message::Text(
+        json!({
+            "type": "viewer_left",
+            "viewer_id": viewer_id,
+            "viewer_count": host_viewers.len()
+        })
+        .to_string(),
+    ));
+    send_task.abort();
+}
