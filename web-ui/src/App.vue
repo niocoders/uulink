@@ -854,4 +854,5 @@ onMounted(bootstrap);
   font-size: 13px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 }
+@media(max-width:700px){.uu-shell{height:100dvh}.uu-titlebar{height:46px;padding-left:12px}.tb-right{min-width:0}.server-pill{max-width:135px;overflow:hidden}.server-pill .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.uu-main{flex-direction:column}.uu-content{min-height:0;height:auto;overflow:auto}.uu-rail{order:2;min-width:0;width:100%;flex-direction:row;padding:6px 8px max(6px,env(safe-area-inset-bottom));border-right:0;border-top:1px solid var(--border);flex-shrink:0}.user-box{margin:0 7px 0 0;flex-shrink:0}.avatar{width:30px;height:30px}.u-name{max-width:42px;font-size:10px}.rail-nav{flex-direction:row;gap:3px;min-width:0}.rail-item{font-size:11px;padding:8px 3px;min-width:0}.rail-foot{padding:0 0 0 5px}.logout-mini{min-height:36px}.uu-toast{bottom:85px;width:max-content;max-width:92vw}}
 </style>

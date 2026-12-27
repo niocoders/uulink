@@ -17,3 +17,10 @@ config.toml
 # OS
 .DS_Store
 Thumbs.db
+
+# Android build and local SDK/credentials
+.gradle/
+android-controller/**/build/
+android-controller/local.properties
+*.jks
+*.keystore

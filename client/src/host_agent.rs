@@ -258,7 +258,7 @@ pub async fn run_host_agent(
                                 let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                 let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                 let m = val.get("monitor").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                tokio::task::spawn_blocking(move || handle_mouse_move(x, y, m));
+                                let _ = tokio::task::spawn_blocking(move || handle_mouse_move(x, y, m)).await;
                             }
                             "mouse_down" | "mouse_up" => {
                                 let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -270,14 +270,14 @@ pub async fn run_host_agent(
                                     .unwrap_or("left")
                                     .to_string();
                                 let down = mtype == "mouse_down";
-                                tokio::task::spawn_blocking(move || {
+                                let _ = tokio::task::spawn_blocking(move || {
                                     handle_mouse_button(x, y, m, &btn, down);
-                                });
+                                }).await;
                             }
                             "mouse_wheel" => {
                                 let dx = val.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                                 let dy = val.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                                tokio::task::spawn_blocking(move || handle_mouse_wheel(dx, dy));
+                                let _ = tokio::task::spawn_blocking(move || handle_mouse_wheel(dx, dy)).await;
                             }
                             "key_down" | "key_up" => {
                                 let key = val
@@ -286,7 +286,7 @@ pub async fn run_host_agent(
                                     .unwrap_or("")
                                     .to_string();
                                 let down = mtype == "key_down";
-                                tokio::task::spawn_blocking(move || handle_key(&key, down));
+                                let _ = tokio::task::spawn_blocking(move || handle_key(&key, down)).await;
                             }
                             "key_combo" => {
                                 let keys: Vec<String> = val
@@ -298,7 +298,7 @@ pub async fn run_host_agent(
                                             .collect()
                                     })
                                     .unwrap_or_default();
-                                tokio::task::spawn_blocking(move || handle_key_combo(&keys));
+                                let _ = tokio::task::spawn_blocking(move || handle_key_combo(&keys)).await;
                             }
                             "privacy_screen" => {
                                 let enabled =

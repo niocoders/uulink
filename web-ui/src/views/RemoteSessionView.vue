@@ -62,7 +62,7 @@
           @change="applyPreset"
         >
           <option value="office444">办公高画质</option>
-          <option value="uhd4k">4K 原画超清</option>
+          <option value="uhd4k">原始分辨率高画质</option>
           <option value="esports144">最高 120 FPS（目标）</option>
           <option value="eco">弱网流畅</option>
         </select>
@@ -165,9 +165,11 @@
         ref="canvasRef"
         class="remote-canvas"
         tabindex="0"
-        @mousemove="onMouseMove"
-        @mousedown="onMouseDown"
-        @mouseup="onMouseUp"
+        @pointermove="onPointerMove"
+        @pointerdown="onPointerDown"
+        @pointerup="onPointerUp"
+        @pointercancel="onPointerCancel"
+        @lostpointercapture="onPointerCancel"
         @wheel.prevent="onWheel"
         @contextmenu.prevent
         @keydown.prevent="onKeyDown"
@@ -188,6 +190,23 @@
           返回主界面
         </button>
       </div>
+    </div>
+
+    <div v-if="touchControls && !connecting" class="touch-toolbar" aria-label="移动端控制">
+      <button class="hud-action" :class="{on: touchRight}" @click="touchRight = !touchRight">{{ touchRight ? '下一次触摸：右键' : '右键' }}</button>
+      <button class="hud-action" @click="sendJson({type:'mouse_wheel',dx:0,dy:-120})">向上滚动</button>
+      <button class="hud-action" @click="sendJson({type:'mouse_wheel',dx:0,dy:120})">向下滚动</button>
+      <button class="hud-action" @click="showMobileText = !showMobileText">文本</button>
+      <button class="hud-action quit" @click="emit('close')">结束远控</button>
+    </div>
+    <div v-if="showMobileText && !connecting" class="mobile-text-panel">
+      <label for="mobile-text">输入文本并手动发送至远程剪贴板</label>
+      <textarea id="mobile-text" v-model="mobileText" maxlength="4096" rows="3" placeholder="输入文本"></textarea>
+      <div class="mobile-text-actions">
+        <button class="hud-action" @click="sendMobileText" :disabled="!mobileText">发送到剪贴板</button>
+        <button class="hud-action" @click="sendCombo(['Control','v'])">粘贴</button>
+        <button class="hud-action" @click="showMobileText = false">关闭</button>
+      </div><small>发送后，请确认远程文本输入位置，再点击粘贴。请勿在此输入不应共享的信息。</small>
     </div>
 
     <!-- 远程文件传输抽屉 -->
@@ -244,7 +263,7 @@
           v-if="!fileItems.length"
           class="fd-empty"
         >
-          点击「前往」读取被控电脑桌面与磁盘文件
+          点击「前往」读取被控端 UULink Transfers 共享目录（25 MiB 上限）
         </div>
       </div>
     </aside>
@@ -316,6 +335,10 @@ let lastMoveTs = 0;
 let rendering = false;
 let pendingFrame: Blob | null = null;
 let disposed = false;
+const touchControls = ref(window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0);
+const touchRight = ref(false), showMobileText = ref(false), mobileText = ref('');
+let activePointer: { id: number; button: string; x: number; y: number; monitor: number } | null = null;
+const pressedKeys = new Map<string, {key:string;code:string}>();
 
 const rttColor = computed(() => {
   if (rttMs.value <= 0) return '#94a3b8';
@@ -482,26 +505,59 @@ function mapButton(btn: number): string {
   return 'left';
 }
 
-function onMouseDown(e: MouseEvent) {
-  canvasRef.value?.focus();
-  const { x, y } = getNormCoords(e);
-  sendJson({ type: 'mouse_down', x, y, button: mapButton(e.button), monitor: currentMonitor.value });
+function onPointerDown(e: PointerEvent) {
+  if (connecting.value || activePointer || !e.isPrimary) return;
+  if (e.pointerType !== 'mouse') e.preventDefault();
+  else canvasRef.value?.focus();
+  const {x,y}=getNormCoords(e);
+  const button=e.pointerType === 'touch' && touchRight.value ? 'right' : mapButton(e.button);
+  if (e.pointerType === 'touch') touchRight.value=false;
+  activePointer={id:e.pointerId,button,x,y,monitor:currentMonitor.value};
+  try{canvasRef.value?.setPointerCapture(e.pointerId)}catch{}
+  sendJson({type:'mouse_down',x,y,button,monitor:currentMonitor.value});
 }
-
-function onMouseUp(e: MouseEvent) {
-  const { x, y } = getNormCoords(e);
-  sendJson({ type: 'mouse_up', x, y, button: mapButton(e.button), monitor: currentMonitor.value });
+function onPointerMove(e: PointerEvent) {
+  if (connecting.value) return;
+  if (activePointer) {
+    if(activePointer.id!==e.pointerId)return;
+    const {x,y}=getNormCoords(e);activePointer.x=x;activePointer.y=y;
+    if(e.pointerType!=='mouse')e.preventDefault();
+    onMouseMove(e);
+  } else if(e.pointerType==='mouse') onMouseMove(e);
 }
-
+function releasePointer(e?: PointerEvent) {
+  const p=activePointer;
+  if(!p || (e && e.pointerId!==p.id))return;
+  activePointer=null;
+  const coords=e && e.type==='pointerup' ? getNormCoords(e) : p;
+  sendJson({type:'mouse_up',x:coords.x,y:coords.y,button:p.button,monitor:p.monitor});
+  try{if(canvasRef.value?.hasPointerCapture(p.id))canvasRef.value.releasePointerCapture(p.id)}catch{}
+}
+function onPointerUp(e:PointerEvent){if(e.pointerType!=='mouse')e.preventDefault();releasePointer(e)}
+function onPointerCancel(e:PointerEvent){releasePointer(e)}
+function releaseInputs(){
+  releasePointer();
+  for(const v of pressedKeys.values())sendJson({type:'key_up',...v});
+  pressedKeys.clear();
+}
+function sendMobileText(){
+  if(!mobileText.value || connecting.value)return;
+  sendJson({type:'clipboard_set',text:mobileText.value});
+  mobileText.value='';
+  emit('toast','已请求写入远程剪贴板；请确认目标输入位置后粘贴');
+}
 function onWheel(e: WheelEvent) {
   sendJson({ type: 'mouse_wheel', dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) });
 }
 
 function onKeyDown(e: KeyboardEvent) {
+  if (connecting.value || e.repeat) return;
+  pressedKeys.set(e.code || e.key, {key:e.key,code:e.code});
   sendJson({ type: 'key_down', key: e.key, code: e.code });
 }
 
 function onKeyUp(e: KeyboardEvent) {
+  if(!pressedKeys.delete(e.code || e.key)) return;
   sendJson({ type: 'key_up', key: e.key, code: e.code });
 }
 
@@ -643,7 +699,10 @@ async function renderFrame(blob: Blob) {
   }
 }
 
+function onVisibilityChange() { if(document.hidden) releaseInputs(); }
 onMounted(() => {
+  window.addEventListener('blur',releaseInputs);
+  document.addEventListener('visibilitychange',onVisibilityChange);
   const qs = new URLSearchParams();
   const tok = getToken();
   if (tok) qs.set('token', tok);
@@ -728,6 +787,7 @@ onMounted(() => {
   };
 
   ws.onclose = () => {
+    releaseInputs();
     closeP2p();
     if (pingTimer) clearInterval(pingTimer);
     if (fpsTimer) clearInterval(fpsTimer);
@@ -743,6 +803,9 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  releaseInputs();
+  window.removeEventListener('blur',releaseInputs);
+  document.removeEventListener('visibilitychange',onVisibilityChange);
   disposed = true;
   pendingFrame = null;
   if (pingTimer) clearInterval(pingTimer);
@@ -877,6 +940,8 @@ onUnmounted(() => {
   overflow: hidden;
 }
 .remote-canvas {
+  touch-action: none;
+  user-select: none;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
@@ -972,4 +1037,9 @@ onUnmounted(() => {
   color: var(--text-3);
   font-size: 12px;
 }
+ .touch-toolbar{display:flex;gap:6px;position:fixed;z-index:1610;bottom:max(12px,env(safe-area-inset-bottom));left:12px;right:12px;justify-content:center;flex-wrap:wrap;padding:8px;border-radius:15px;background:#111927e8;border:1px solid #566579}
+.touch-toolbar .hud-action,.mobile-text-actions .hud-action{min-height:42px;font-size:13px;border-radius:10px}
+.mobile-text-panel{position:fixed;z-index:1620;bottom:80px;left:12px;right:12px;max-width:520px;margin:auto;background:#172232;color:#fff;padding:14px;border:1px solid #617085;border-radius:15px;display:flex;flex-direction:column;gap:9px}
+.mobile-text-panel textarea{font:inherit;resize:vertical;min-height:78px;padding:10px;border-radius:10px}.mobile-text-actions{display:flex;gap:7px;flex-wrap:wrap}.mobile-text-panel small{color:#c7d1df}
+@media(max-width:850px),(pointer:coarse){.hud-wrap{left:8px;right:8px;transform:none;align-items:stretch;top:max(8px,env(safe-area-inset-top))}.hud-bar,.shortcut-bar{width:100%;max-width:100%;overflow-x:auto;flex-wrap:nowrap;border-radius:14px;white-space:nowrap;scrollbar-width:thin}.hud-action,.hud-sel{flex-shrink:0;min-height:36px}.hud-stat{flex-shrink:0}.hud-mini{align-self:center}.stage{padding:62px 0 100px}.file-drawer{max-width:100vw!important;width:min(440px,100vw)!important}}
 </style>
