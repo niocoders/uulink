@@ -31,6 +31,7 @@ export interface UpdateStatus {
   auto_update: boolean;
   verified: boolean;
   can_download: boolean;
+  can_install: boolean;
   downloaded_path: string | null;
 }
 
@@ -106,6 +107,15 @@ export const desktopBridge = {
 
   async downloadVerifiedUpdate(version: string): Promise<UpdateStatus> {
     return tauriInvoke<UpdateStatus>('download_verified_update', { version });
+  },
+  async installVerifiedUpdate(): Promise<UpdateStatus> {
+    return tauriInvoke<UpdateStatus>('install_verified_update');
+  },
+  async setControllerBusy(busy:boolean):Promise<void>{
+    if(isTauriEnv())await tauriInvoke('set_controller_busy',{busy});
+  },
+  async markRdpUsed():Promise<void>{
+    if(isTauriEnv())await tauriInvoke('mark_rdp_used');
   },
   async checkUpdateNow(): Promise<UpdateStatus | null> {
     if (!isTauriEnv()) return null;

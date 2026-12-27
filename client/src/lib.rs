@@ -24,7 +24,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
-use updater::{download_update, check_and_apply_silent_update, spawn_background_updater, UpdateStatusDto, UpdaterState};
+use updater::{download_update, launch_verified_install, check_and_apply_silent_update, spawn_background_updater, UpdateStatusDto, UpdaterState};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -65,6 +65,16 @@ struct ClientState {
     privacy_active: Arc<AtomicBool>,
     active_viewers: Arc<AtomicUsize>,
     updater: Arc<UpdaterState>,
+    controller_activity:tokio::sync::Mutex<ControllerActivity>,
+    install_started:AtomicBool,
+}
+struct ControllerActivity{busy:bool,rdp_used:bool}
+fn installation_gate(host_busy:bool,activity:&ControllerActivity,started:bool)->Result<(),String>{
+    if started{return Err("安装器已启动，请先重启客户端".into())}
+    if host_busy{return Err("请先暂停本机被控服务并确认会话全部退出".into())}
+    if activity.busy{return Err("请先结束客户端内的所有远控会话".into())}
+    if activity.rdp_used{return Err("本次启动曾使用 RDP；请关闭外部 RDP 会话并重启 UULink 后再安装".into())}
+    Ok(())
 }
 
 struct AgentTask{stop:Arc<AtomicBool>,task:tokio::task::JoinHandle<()>}
@@ -172,6 +182,7 @@ async fn start_host_agent(app:AppHandle,state:State<'_,ClientState>,server_url:S
     if !trusted_server_url(&server_url){return Err("远程服务地址必须使用 HTTPS；仅本机回环允许 HTTP".into())}
     let server_url=reqwest::Url::parse(&server_url).map_err(|_|"服务地址无效".to_string())?.origin().ascii_serialization();
     let mut task_slot=state.agent_task.lock().await;
+    if state.install_started.load(Ordering::SeqCst){return Err("安装器已启动；请完成或取消安装后重启客户端".into())}
     if task_slot.as_ref().is_some_and(|a|!a.task.is_finished()){return Err("本机被控服务已开启或正在停止；请先暂停".into())}
     if let Some(old)=task_slot.take(){let _=old.task.await;}
     let id={
@@ -237,8 +248,25 @@ fn enable_windows_rdp() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn launch_mstsc(address: String) -> Result<String, String> {
-    launch_local_mstsc(&address)
+async fn launch_mstsc(state:State<'_,ClientState>,address: String) -> Result<String, String> {
+    let mut activity=state.controller_activity.lock().await;
+    if state.install_started.load(Ordering::SeqCst){return Err("安装器已启动，请先重启客户端".into())}
+    activity.rdp_used=true;launch_local_mstsc(&address)
+}
+
+#[tauri::command]
+async fn set_controller_busy(state:State<'_,ClientState>,busy:bool)->Result<(),String>{
+    let mut activity=state.controller_activity.lock().await;
+    if busy&&state.install_started.load(Ordering::SeqCst){return Err("安装器已启动，请先重启客户端".into())}
+    activity.busy=busy;Ok(())
+}
+#[tauri::command]
+async fn mark_rdp_used(state:State<'_,ClientState>)->Result<(),String>{
+    let mut activity=state.controller_activity.lock().await;
+    if state.install_started.load(Ordering::SeqCst){return Err("安装器已启动，请先重启客户端".into())}
+    // External MSTSC processes cannot be reliably observed. Conservatively disable in-app
+    // installer launch for this app lifetime once an RDP tunnel has been requested.
+    activity.rdp_used=true;Ok(())
 }
 
 #[tauri::command]
@@ -251,6 +279,7 @@ async fn check_update_now(
     app: AppHandle,
     state: State<'_, ClientState>,
 ) -> Result<UpdateStatusDto, String> {
+    if state.install_started.load(Ordering::SeqCst){return Err("安装器已启动，请先重启客户端".into())}
     Ok(check_and_apply_silent_update(
         app,
         state.updater.clone(),
@@ -261,7 +290,21 @@ async fn check_update_now(
 
 #[tauri::command]
 async fn download_verified_update(state: State<'_, ClientState>, version: String) -> Result<UpdateStatusDto, String> {
+    if state.install_started.load(Ordering::SeqCst){return Err("安装器已启动，请先重启客户端".into())}
     download_update(state.updater.clone(), version).await
+}
+#[tauri::command]
+async fn install_verified_update(state:State<'_,ClientState>)->Result<UpdateStatusDto,String>{
+    // Hold both lifecycle locks until the visible installer has been launched or declined.
+    let task=state.agent_task.lock().await;
+    let activity=state.controller_activity.lock().await;
+    let host_busy=task.as_ref().is_some_and(|a|!a.task.is_finished())||state.agent_running.load(Ordering::SeqCst)||state.agent_stopping.load(Ordering::SeqCst)||state.active_viewers.load(Ordering::SeqCst)>0;
+    installation_gate(host_busy,&activity,state.install_started.load(Ordering::SeqCst))?;
+    // Fail closed even if an invoke is cancelled while a native confirmation dialog is open.
+    state.install_started.store(true,Ordering::SeqCst);
+    let result=launch_verified_install(state.updater.clone()).await;
+    if !matches!(&result,Ok(status) if status.state=="install_started"){state.install_started.store(false,Ordering::SeqCst);}
+    result
 }
 #[tauri::command]
 fn window_start_dragging(app: AppHandle) {
@@ -315,6 +358,8 @@ pub fn run() {
         privacy_active,
         active_viewers,
         updater,
+        controller_activity:tokio::sync::Mutex::new(ControllerActivity{busy:true,rdp_used:false}),
+        install_started:AtomicBool::new(false),
     };
 
     tauri::Builder::default()
@@ -370,6 +415,9 @@ pub fn run() {
             get_update_status,
             check_update_now,
             download_verified_update,
+            install_verified_update,
+            set_controller_busy,
+            mark_rdp_used,
             window_start_dragging,
             window_minimize,
             window_toggle_maximize,
@@ -382,6 +430,14 @@ pub fn run() {
 #[cfg(test)]
 mod consent_tests{
     use super::*;
+    #[test]fn installer_only_when_all_local_control_idle(){
+        let idle=ControllerActivity{busy:false,rdp_used:false};
+        assert!(installation_gate(false,&idle,false).is_ok());
+        assert!(installation_gate(true,&idle,false).is_err());
+        assert!(installation_gate(false,&idle,true).is_err());
+        assert!(installation_gate(false,&ControllerActivity{busy:true,rdp_used:false},false).is_err());
+        assert!(installation_gate(false,&ControllerActivity{busy:false,rdp_used:true},false).is_err());
+    }
     #[test]fn service_origin_requires_tls_except_loopback(){
         for value in ["https://desk.example.com","https://desk.example.com:9527/","http://127.0.0.1:9527","http://localhost:9527"]{assert!(trusted_server_url(value),"{value}");}
         for value in ["http://desk.example.com","http://192.168.1.2:9527","https://name:password@desk.example.com","https://desk.example.com/api","https://desk.example.com/?token=example","file:///tmp/example"]{assert!(!trusted_server_url(value),"{value}");}

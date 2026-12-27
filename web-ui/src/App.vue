@@ -408,7 +408,7 @@
       :device-id="activeSession.deviceId"
       :password="activeSession.password"
       :open-files="activeSession.openFiles"
-      @close="activeSession = null"
+      @close="closeRemoteSession"
       @switch-mstsc="switchSessionToMstsc"
       @toast="showToast"
     />
@@ -424,7 +424,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue';
 import {
   apiRequest,
   formatDeviceCode,
@@ -457,6 +457,7 @@ const settingsSection = ref<'server' | 'security' | 'display' | 'about'>('server
 const settingsSectionKey = ref(0);
 
 const activeSession = ref<{ deviceId: string; password: string; openFiles: boolean } | null>(null);
+let controllerOpening=false;
 const toastMsg = ref('');
 let toastTimer: number | undefined;
 
@@ -565,7 +566,7 @@ async function onAuthenticated(user: UserInfo) {
 }
 
 async function logout() {
-  activeSession.value = null;
+  await closeRemoteSession();
   if (isDesktop) await desktopBridge.stopHostAgent().catch(() => {});
   setToken('');
   currentUser.value = null;
@@ -573,11 +574,21 @@ async function logout() {
   showToast('已退出登录');
 }
 
-function openRemoteSession(payload: { deviceId: string; password: string; openFiles: boolean }) {
-  activeSession.value = payload;
+async function openRemoteSession(payload: { deviceId: string; password: string; openFiles: boolean }) {
+  if(controllerOpening || activeSession.value)return;
+  controllerOpening=true;
+  try{await desktopBridge.setControllerBusy(true);activeSession.value=payload;}
+  catch(e){showToast(String(e))}
+  finally{controllerOpening=false;}
+}
+async function closeRemoteSession(){
+  activeSession.value=null;
+  await nextTick(); // unmount and close the controller transport before clearing its native busy flag
+  if(!activeSession.value&&!controllerOpening)await desktopBridge.setControllerBusy(false).catch(e=>showToast(String(e)));
 }
 
 async function openMstscTunnel(payload: { deviceId: string; password: string }) {
+  try{await desktopBridge.markRdpUsed();}catch(e){showToast(String(e));return;}
   mstscModal.visible = true;
   mstscModal.loading = true;
   mstscModal.error = '';
@@ -602,9 +613,10 @@ async function openMstscTunnel(payload: { deviceId: string; password: string }) 
   }
 }
 
-function switchSessionToMstsc(payload: { deviceId: string; password: string }) {
-  activeSession.value = null;
-  openMstscTunnel(payload);
+async function switchSessionToMstsc(payload: { deviceId: string; password: string }) {
+  // Mark external RDP use before clearing the built-in connection flag.
+  try{await desktopBridge.markRdpUsed();}catch(e){showToast(String(e));return;}
+  await closeRemoteSession();void openMstscTunnel(payload);
 }
 
 async function launchLocalMstsc() {
@@ -621,7 +633,7 @@ function copyCmd() {
   showToast('已复制 mstsc 连接命令');
 }
 
-onMounted(()=>{void bootstrap();if(isDesktop){void readLocalHost();localHostTimer=window.setInterval(readLocalHost,750);}});
+onMounted(()=>{void bootstrap();if(isDesktop){void desktopBridge.setControllerBusy(false).catch(e=>showToast(String(e)));void readLocalHost();localHostTimer=window.setInterval(readLocalHost,750);}});
 onUnmounted(()=>{if(localHostTimer)clearInterval(localHostTimer);});
 </script>
 

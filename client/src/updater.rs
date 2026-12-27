@@ -16,10 +16,10 @@ pub struct UpdateManifest {pub version:String,pub tag:String,pub windows_x64:Opt
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateStatusDto {
     pub current_version:String,pub latest_version:Option<String>,pub state:String,pub message:String,
-    pub auto_update:bool,pub verified:bool,pub can_download:bool,pub downloaded_path:Option<String>,
+    pub auto_update:bool,pub verified:bool,pub can_download:bool,pub can_install:bool,pub downloaded_path:Option<String>,
 }
 impl Default for UpdateStatusDto {
-    fn default()->Self{Self{current_version:env!("CARGO_PKG_VERSION").into(),latest_version:None,state:"idle".into(),message:"仅后台检查；签名验证通过后可手动下载官方更新".into(),auto_update:false,verified:false,can_download:false,downloaded_path:None}}
+    fn default()->Self{Self{current_version:env!("CARGO_PKG_VERSION").into(),latest_version:None,state:"idle".into(),message:"仅后台检查；签名验证通过后可手动下载官方更新".into(),auto_update:false,verified:false,can_download:false,can_install:false,downloaded_path:None}}
 }
 pub struct UpdaterState {pub status:Mutex<UpdateStatusDto>,pub busy:AtomicBool}
 impl UpdaterState {
@@ -28,7 +28,7 @@ impl UpdaterState {
     pub fn set_server_url(&self,_url:&str){}
     pub fn get_status(&self)->UpdateStatusDto{self.status.lock().map(|g|g.clone()).unwrap_or_default()}
     fn update(&self,state:&str,msg:String,latest:Option<String>,verified:bool,can_download:bool,path:Option<String>){
-        if let Ok(mut g)=self.status.lock(){g.state=state.into();g.message=msg;g.latest_version=latest;g.verified=verified;g.can_download=can_download;g.downloaded_path=path;}
+        if let Ok(mut g)=self.status.lock(){g.state=state.into();g.message=msg;g.latest_version=latest;g.verified=verified;g.can_download=can_download;g.can_install=cfg!(target_os="windows")&&state=="downloaded"&&verified&&path.is_some();g.downloaded_path=path;}
     }
 }
 struct BusyGuard<'a>(&'a AtomicBool);
@@ -137,13 +137,70 @@ pub async fn download_update(updater:Arc<UpdaterState>,expected:String)->Result<
         download_verified(&c,a).await
     }.await;
     match result{
-        Ok(path)=>{updater.update("downloaded",format!("已校验并保存：{path}；请在结束远程会话后手动安装"),Some(expected),true,false,Some(path));Ok(updater.get_status())},
+        Ok(path)=>{updater.update("downloaded",format!("已校验并保存：{path}；{}",if cfg!(target_os="windows"){"暂停本机被控并结束控制会话后可确认安装"}else{"请在结束远程会话后手动安装"}),Some(expected),true,false,Some(path));Ok(updater.get_status())},
         Err(e)=>{updater.update("error",e.clone(),None,false,false,None);Err(e)}
+    }
+}
+// A local installer is never supplied by the web UI. Re-check the official signed
+// manifest, size and digest of the exact internally downloaded package immediately before launch.
+#[cfg(any(target_os="windows",test))]
+fn verify_installer_reader(mut reader:impl std::io::Read,a:&PlatformAsset)->Result<(),String>{
+    let mut hash=Sha256::new();let mut total=0u64;let mut buf=[0u8;65536];
+    loop{
+        let n=reader.read(&mut buf).map_err(|_|"读取本地安装包失败".to_string())?;
+        if n==0{break}total=total.saturating_add(n as u64);
+        if total>a.size||total>MAX_PACKAGE{return Err("本地安装包大小不匹配".into())}
+        hash.update(&buf[..n]);
+    }
+    if total!=a.size||!hex::encode(hash.finalize()).eq_ignore_ascii_case(&a.sha256){return Err("本地安装包已损坏或被修改，拒绝执行".into())}Ok(())
+}
+
+#[cfg(target_os="windows")]
+fn confirm_and_launch(path:std::path::PathBuf,a:PlatformAsset,version:String)->Result<bool,String>{
+    use std::os::windows::fs::{MetadataExt,OpenOptionsExt};
+    // FILE_SHARE_READ only: prevent other handles from replacing/writing the file during verification and CreateProcess.
+    // FILE_FLAG_OPEN_REPARSE_POINT: reject a file-level reparse point, never resolve it silently.
+    let file=std::fs::OpenOptions::new().read(true).share_mode(1).custom_flags(0x00200000)
+        .open(&path).map_err(|_|"无法锁定本地安装包，请重新下载".to_string())?;
+    let info=file.metadata().map_err(|_|"读取安装包属性失败".to_string())?;
+    if !info.is_file()||info.file_attributes()&0x400!=0||info.len()!=a.size{return Err("安装包类型或大小异常，拒绝执行".into())}
+    verify_installer_reader(&file,&a)?;
+    #[link(name="user32")]
+    extern "system"{fn MessageBoxW(hwnd:*mut std::ffi::c_void,text:*const u16,caption:*const u16,flags:u32)->i32;}
+    let message=format!("官方签名与本地安装包校验通过：v{version}。\n\n请确保所有外部 MSTSC/RDP 会话均已结束。安装器将可见运行，可能要求关闭 UULink 或提升权限。\n是否现在打开安装器？");
+    let wide=|s:&str|s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let message=wide(&message);let title=wide("UULink · 本机确认安装更新");
+    // MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND.
+    let answer=unsafe{MessageBoxW(std::ptr::null_mut(),message.as_ptr(),title.as_ptr(),0x00000004|0x00000030|0x00000100|0x00010000)};
+    if answer!=6{return Ok(false)}
+    // Direct child process, no shell, elevation flags, silent options, or remote command arguments.
+    // Keep the validated handle locked until Windows has opened the executable.
+    let _child=std::process::Command::new(&path).spawn().map_err(|_|"无法启动安装器；请在确认签名安装包后通过系统手动安装".to_string())?;
+    drop(file);Ok(true)
+}
+
+pub async fn launch_verified_install(updater:Arc<UpdaterState>)->Result<UpdateStatusDto,String>{
+    #[cfg(not(target_os="windows"))]{let _=updater;return Err("Linux 请使用系统软件包管理器安装已校验的 DEB".into());}
+    #[cfg(target_os="windows")]{
+        if updater.busy.swap(true,Ordering::SeqCst){return Err("更新任务正在进行，请稍后".into())}
+        let _guard=BusyGuard(&updater.busy);
+        let current=updater.get_status();
+        if !current.can_install{return Err("请先下载并验证官方安装包".into())}
+        let version=current.latest_version.ok_or_else(||"缺少已验证版本".to_string())?;
+        let path=std::path::PathBuf::from(current.downloaded_path.ok_or_else(||"缺少已下载安装包".to_string())?);
+        let c=client()?;let m=verified_manifest(&c).await?;
+        if m.version!=version||!is_newer_version(&version,env!("CARGO_PKG_VERSION")){return Err("最新签名版本已变化，请重新检查并下载".into())}
+        let a=asset(&m).ok_or_else(||"缺少有效的 Windows 安装包".to_string())?.clone();
+        if !path.is_absolute()||path.file_name().and_then(|n|n.to_str())!=Some(a.filename.as_str()){return Err("本地安装包名称与签名清单不符".into())}
+        let install_version=version.clone();
+        let result=tokio::task::spawn_blocking(move||confirm_and_launch(path,a,install_version)).await.map_err(|_|"安装确认任务失败".to_string())??;
+        if result{updater.update("install_started","已启动可见安装器，安装完成后请重新打开 UULink；在此之前禁止新建远控会话".into(),Some(version),true,false,None);}
+        Ok(updater.get_status())
     }
 }
 pub fn spawn_background_updater(app:AppHandle,updater:Arc<UpdaterState>,active_viewers:Arc<AtomicUsize>){
     tauri::async_runtime::spawn(async move{tokio::time::sleep(Duration::from_secs(8)).await;loop{
-        if updater.get_status().state!="downloaded"{let _=check_and_apply_silent_update(app.clone(),updater.clone(),active_viewers.clone()).await;}
+        if !matches!(updater.get_status().state.as_str(),"downloaded"|"install_started"){let _=check_and_apply_silent_update(app.clone(),updater.clone(),active_viewers.clone()).await;}
         tokio::time::sleep(Duration::from_secs(30*60)).await;
     }});
 }
@@ -156,6 +213,14 @@ mod tests{
         let mut a=PlatformAsset{filename:"UULink-setup.exe".into(),size:10,sha256:"a".repeat(64),url:format!("{BASE}/download/v0.4.2/UULink-setup.exe")};
         assert!(valid_asset(&m,&a,"-setup.exe"));a.url="https://example.com/UULink-setup.exe".into();assert!(!valid_asset(&m,&a,"-setup.exe"));
         a.filename="../UULink-setup.exe".into();assert!(!valid_asset(&m,&a,"-setup.exe"));
+    }
+    #[test]fn refuses_modified_local_package(){
+        let bytes=b"synthetic fixture";
+        let a=PlatformAsset{filename:"test-setup.exe".into(),size:bytes.len() as u64,sha256:hex::encode(Sha256::digest(bytes)),url:String::new()};
+        assert!(verify_installer_reader(&bytes[..],&a).is_ok());
+        assert!(verify_installer_reader(&b"synthetic fixturE"[..],&a).is_err());
+        assert!(verify_installer_reader(&bytes[..4],&a).is_err());
+        assert!(verify_installer_reader(&b"synthetic fixture extra"[..],&a).is_err());
     }
     #[test]fn verifies_rsa_and_rejects_tampering(){
         let key=STANDARD.decode("MIIBCgKCAQEAzWuin0+jdf4NEYbHtdhHBpOwjve2j9VQpzYbMQD/4UAT3sJQh1GK2KF3rWF7kA10ludSlGAdIVyxg+aMq1A6tOEEEyGgFG8pe+if+bSUKS8pZQeMJnm7HUHhEeyMrtX0MEGSpqUy5T7mH75Pl/ani9M5j1/j/24vDDu7EHrYoIvLjD/bSMUziuedeE35vRDJA2XTAY3526bkK+Nm5qhE46XKyuxuAntUKJCjniWNVJjkSyLCTjEaZ071adDet9zHSBWvC1B55c2CuLEb2BOh4LQnUJZvSGCbVp65wk9shqGdl1YCsUC4RuV0kfcOK95mS8Q9YwxjKe2/B3NeusqoswIDAQAB").unwrap();

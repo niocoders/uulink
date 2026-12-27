@@ -264,6 +264,7 @@
                 {{ checkingUpdate ? '处理中...' : '立即检查更新' }}
               </button>
               <button v-if="updateStatus.can_download" class="btn btn-sm" :disabled="checkingUpdate" @click="downloadSignedUpdate">下载已签名安装包</button>
+              <button v-if="updateStatus.can_install" class="btn btn-sm btn-primary" :disabled="checkingUpdate" @click="installSignedUpdate">确认安装更新</button>
             </div>
           </div>
           <div class="ab-row">
@@ -374,7 +375,7 @@ async function triggerUpdateCheck() {
 
 async function downloadSignedUpdate() {
   const version = updateStatus.value?.latest_version;
-  if (!version || !updateStatus.value?.can_download || !window.confirm(`下载已签名的 v${version} 官方安装包？下载后不会自动执行，请结束远程会话后手动安装。`)) return;
+  if (!version || !updateStatus.value?.can_download || !window.confirm(`下载已签名的 v${version} 官方安装包？下载不会自动执行；安装前请结束远程会话并暂停本机被控。`)) return;
   checkingUpdate.value = true;
   try {
     updateStatus.value = await desktopBridge.downloadVerifiedUpdate(version);
@@ -383,6 +384,14 @@ async function downloadSignedUpdate() {
     emit('toast', String(e));
     updateStatus.value = await desktopBridge.getUpdateStatus().catch(() => null);
   } finally { checkingUpdate.value = false; }
+}
+
+async function installSignedUpdate(){
+  if(!updateStatus.value?.can_install||checkingUpdate.value)return;
+  checkingUpdate.value=true;
+  try{updateStatus.value=await desktopBridge.installVerifiedUpdate();emit('toast',updateStatus.value.message)}
+  catch(e){emit('toast',String(e));updateStatus.value=await desktopBridge.getUpdateStatus().catch(()=>null)}
+  finally{checkingUpdate.value=false}
 }
 
 async function testConnection() {
