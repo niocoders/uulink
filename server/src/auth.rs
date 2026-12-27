@@ -104,7 +104,7 @@ pub async fn claims_current(state:&AppState,claims:&Claims)->bool {
 pub async fn authenticate_token(state:&AppState,token:&str)->Result<Claims,String>{
     let secret=state.config.read().await.jwt_secret.clone();
     let claims=decode_token(token,&secret)?;
-    if !claims_current(state,&claims){return Err("账号已停用或登录已失效，请重新登录".into())}
+    if !claims_current(state,&claims).await{return Err("账号已停用或登录已失效，请重新登录".into())}
     Ok(claims)
 }
 
