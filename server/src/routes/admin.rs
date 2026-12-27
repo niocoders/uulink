@@ -1,7 +1,7 @@
 use crate::auth::{AdminUser,hash_password};
 use crate::config::{save_config, IceServerConfig};
 use crate::state::{AppState, MonitorInfo};
-use axum::{extract::{State,Path}, http::StatusCode, Json};
+use axum::{extract::{State,Path,Query}, http::{StatusCode,header}, Json};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
@@ -70,9 +70,12 @@ pub struct UpdateConfigReq {
 
 pub async fn update_config(
     State(state): State<AppState>,
-    AdminUser(_admin): AdminUser,
+    AdminUser(admin): AdminUser,
     Json(req): Json<UpdateConfigReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _gate=state.update_gate.lock().await;
+    if super::update::pending(){return Err(account_error(StatusCode::CONFLICT,"系统正在维护"))}
+    let db=state.require_db().await.map_err(|e|account_error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
     let mut guard = state.config.write().await;
     let mut cfg = guard.clone();
     if let Some(v) = req.brand_name.filter(|s| !s.trim().is_empty()) {
@@ -99,6 +102,8 @@ pub async fn update_config(
     if let Some(v) = req.ice_servers {
         cfg.ice_servers = v;
     }
+    // The event is an intent, not a claim that the separate filesystem write succeeded.
+    db.append_event(admin.sub,"config_change_requested","global","").await.map_err(|e|account_error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
     save_config(&state.config_path, &cfg).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
@@ -158,7 +163,7 @@ type AccountError=(StatusCode,Json<serde_json::Value>);
 fn account_error(code:StatusCode,msg:&str)->AccountError{(code,Json(json!({"error":msg})))}
 fn valid_password(password:&str)->bool{(12..=128).contains(&password.chars().count())}
 #[derive(Deserialize)]pub struct CreateUserReq{pub username:String,pub password:String}
-pub async fn create_user(State(state):State<AppState>,AdminUser(_):AdminUser,Json(req):Json<CreateUserReq>)->Result<Json<serde_json::Value>,AccountError>{
+pub async fn create_user(State(state):State<AppState>,AdminUser(admin):AdminUser,Json(req):Json<CreateUserReq>)->Result<Json<serde_json::Value>,AccountError>{
     let username=req.username.trim().to_owned();
     if !(3..=64).contains(&username.chars().count())||username.chars().any(|c|c.is_control()||c.is_whitespace())||!valid_password(&req.password){
         return Err(account_error(StatusCode::BAD_REQUEST,"用户名 3–64 位且不含空白；密码 12–128 位"))
@@ -167,11 +172,11 @@ pub async fn create_user(State(state):State<AppState>,AdminUser(_):AdminUser,Jso
     if super::update::pending(){return Err(account_error(StatusCode::CONFLICT,"系统正在维护"))}
     let db=state.require_db().await.map_err(|e|account_error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
     let hash=tokio::task::spawn_blocking(move||hash_password(&req.password)).await.map_err(|_|account_error(StatusCode::INTERNAL_SERVER_ERROR,"生成密码哈希失败"))?;
-    let user=db.create_user(&username,&hash,"user").await.map_err(|e|account_error(StatusCode::CONFLICT,&e))?;
+    let user=db.admin_create_user(admin.sub,&username,&hash).await.map_err(|e|account_error(StatusCode::CONFLICT,&e))?;
     Ok(Json(json!({"user":user})))
 }
 #[derive(Deserialize)]pub struct AccountPolicyReq{pub action:String,#[serde(default)]pub password:Option<String>}
-pub async fn account_policy(State(state):State<AppState>,AdminUser(_):AdminUser,Path(id):Path<i64>,Json(req):Json<AccountPolicyReq>)->Result<Json<serde_json::Value>,AccountError>{
+pub async fn account_policy(State(state):State<AppState>,AdminUser(admin):AdminUser,Path(id):Path<i64>,Json(req):Json<AccountPolicyReq>)->Result<Json<serde_json::Value>,AccountError>{
     let _gate=state.update_gate.lock().await;
     if super::update::pending(){return Err(account_error(StatusCode::CONFLICT,"系统正在维护"))}
     let db=state.require_db().await.map_err(|e|account_error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
@@ -192,6 +197,19 @@ pub async fn account_policy(State(state):State<AppState>,AdminUser(_):AdminUser,
         }
         _=>return Err(account_error(StatusCode::BAD_REQUEST,"未知操作或账号已处于该状态"))
     };
-    db.account_policy(id,user.auth_epoch,next,hash.as_deref()).await.map_err(|e|account_error(StatusCode::CONFLICT,&e))?;
+    let action=match req.action.as_str(){"disable"=>"account_disabled","enable"=>"account_enabled",_=>"account_password_reset"};
+    db.admin_account_policy(admin.sub,id,user.auth_epoch,next,hash.as_deref(),action).await.map_err(|e|account_error(StatusCode::CONFLICT,&e))?;
     Ok(Json(json!({"ok":true,"disabled":next<0,"sessions_revoked":true})))
+}
+
+#[derive(Deserialize)]
+pub struct AuditQuery{pub before:Option<i64>,pub limit:Option<u32>}
+pub async fn audit(State(state):State<AppState>,AdminUser(_):AdminUser,Query(q):Query<AuditQuery>)->Result<impl axum::response::IntoResponse,AccountError>{
+    if q.before.is_some_and(|id|id<=0){return Err(account_error(StatusCode::BAD_REQUEST,"审计分页参数无效"))}
+    let db=state.require_db().await.map_err(|e|account_error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
+    let limit=q.limit.unwrap_or(50).clamp(1,100) as usize;
+    let mut events=db.audit_page(q.before,limit as u32).await.map_err(|e|account_error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
+    let more=events.len()>limit;events.truncate(limit);
+    let next=if more{events.last().map(|e|e.id)}else{None};
+    Ok(([(header::CACHE_CONTROL,"no-store")],Json(json!({"events":events,"next_before":next}))))
 }

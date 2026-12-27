@@ -80,7 +80,7 @@ pub async fn check(State(state):State<AppState>,AdminUser(_admin):AdminUser)->Re
     Ok(Json(json!({"ok":true,"state":"checking"})))
 }
 #[derive(Deserialize)]pub struct StartUpdate{pub version:String}
-pub async fn start(State(state):State<AppState>,AdminUser(_admin):AdminUser,Json(req):Json<StartUpdate>)->Result<Json<Value>,ApiError>{
+pub async fn start(State(state):State<AppState>,AdminUser(admin):AdminUser,Json(req):Json<StartUpdate>)->Result<Json<Value>,ApiError>{
     let _gate=state.update_gate.lock().await;
     let target=version_tuple(&req.version).ok_or_else(||error(StatusCode::BAD_REQUEST,"版本格式无效"))?;
     let current=version_tuple(env!("CARGO_PKG_VERSION")).ok_or_else(||error(StatusCode::SERVICE_UNAVAILABLE,"当前版本格式不可升级"))?;
@@ -93,6 +93,8 @@ pub async fn start(State(state):State<AppState>,AdminUser(_admin):AdminUser,Json
     if status.get("state").and_then(Value::as_str)!=Some("available") || status.get("latest").and_then(Value::as_str)!=Some(req.version.as_str()) || status.get("signed").and_then(Value::as_bool)!=Some(true){
         return Err(error(StatusCode::CONFLICT,"请先确认官方发布包含签名的可用新版本"));
     }
+    let db=state.require_db().await.map_err(|e|error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
+    db.append_event(admin.sub,"update_requested",&req.version,"").await.map_err(|e|error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
     enqueue("apply",&format!("{}\n",req.version))?;
     Ok(Json(json!({"ok":true,"state":"queued"})))
 }

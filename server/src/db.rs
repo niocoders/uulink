@@ -25,9 +25,11 @@ impl DbKind {
 }
 // Snapshots are used only in-process during a maintenance migration; never serialize them to HTTP.
 #[derive(PartialEq,Eq)]
-struct Snapshot { users:Vec<(UserRecord,String)>, devices:Vec<DeviceRecord> }
+struct Snapshot { users:Vec<(UserRecord,String)>, devices:Vec<DeviceRecord>, audit:Vec<AuditRecord> }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize)]
+pub struct AuditRecord {pub id:i64,pub actor_id:i64,pub action:String,pub target:String,pub session_id:String,pub created_at:String}
 #[derive(Debug,Clone,Serialize,PartialEq,Eq)]
-pub struct MigrationReport {pub source:String,pub target:String,pub users:usize,pub devices:usize,pub verified:bool}
+pub struct MigrationReport {pub source:String,pub target:String,pub users:usize,pub devices:usize,pub audit_events:usize,pub verified:bool}
 fn failure(msg:&'static str)->impl FnOnce(sqlx::Error)->String{move |_|msg.to_owned()}
 
 fn sqlite_url(path:&str)->Result<String,String>{
@@ -127,6 +129,12 @@ impl Database {
         }
         sqlx::query(u).execute(&self.pool).await.map_err(failure("用户表初始化失败"))?;
         sqlx::query(d).execute(&self.pool).await.map_err(failure("设备表初始化失败"))?;
+        let audit=match self.kind{
+            DbKind::Sqlite=>"CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT,actor_id BIGINT NOT NULL,action VARCHAR(48) NOT NULL,target VARCHAR(191) NOT NULL,session_id VARCHAR(36) NOT NULL,created_at VARCHAR(40) NOT NULL)",
+            DbKind::Postgres=>"CREATE TABLE IF NOT EXISTS audit_events(id BIGSERIAL PRIMARY KEY,actor_id BIGINT NOT NULL,action VARCHAR(48) NOT NULL,target VARCHAR(191) NOT NULL,session_id VARCHAR(36) NOT NULL,created_at VARCHAR(40) NOT NULL)",
+            DbKind::MySql=>"CREATE TABLE IF NOT EXISTS audit_events(id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,actor_id BIGINT NOT NULL,action VARCHAR(48) NOT NULL,target VARCHAR(191) NOT NULL,session_id VARCHAR(36) NOT NULL,created_at VARCHAR(40) NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        };
+        sqlx::query(audit).execute(&self.pool).await.map_err(failure("审计表初始化失败"))?;
         // Existing 0.4.0 databases gain a persisted account revocation counter.
         if sqlx::query("SELECT auth_epoch FROM users WHERE 1=0").execute(&self.pool).await.is_err(){
             sqlx::query("ALTER TABLE users ADD COLUMN auth_epoch BIGINT NOT NULL DEFAULT 0").execute(&self.pool).await.map_err(failure("账户授权版本字段升级失败"))?;
@@ -134,6 +142,12 @@ impl Database {
         Ok(())
     }
     pub async fn create_user(&self,username:&str,password_hash:&str,role:&str)->Result<UserRecord,String>{
+        self.create_user_inner(username,password_hash,role,None).await
+    }
+    pub async fn admin_create_user(&self,actor:i64,username:&str,password_hash:&str)->Result<UserRecord,String>{
+        self.create_user_inner(username,password_hash,"user",Some(actor)).await
+    }
+    async fn create_user_inner(&self,username:&str,password_hash:&str,role:&str,actor:Option<i64>)->Result<UserRecord,String>{
         if username.chars().count()>191{return Err("用户名太长".into())}
         let now=Utc::now().to_rfc3339();let mut tx=self.pool.begin().await.map_err(failure("创建账户事务失败"))?;
         let insert=self.sql("INSERT INTO users(username,password_hash,role,created_at) VALUES (?,?,?,?)");
@@ -141,6 +155,7 @@ impl Database {
         let select=self.sql("SELECT id,username,role,created_at,auth_epoch FROM users WHERE username=?");
         let row=sqlx::query(&select).bind(username).fetch_one(&mut *tx).await.map_err(failure("读取新账户失败"))?;
         let rec=user_row(row).map_err(failure("账户数据格式不兼容"))?;
+        if let Some(actor)=actor{self.append_event_tx(&mut tx,actor,"account_created",&rec.id.to_string(),"").await?;}
         tx.commit().await.map_err(failure("保存账户失败"))?;Ok(rec)
     }
     pub async fn find_user_by_username(&self,username:&str)->Result<Option<UserAuthRecord>,String>{
@@ -154,15 +169,18 @@ impl Database {
         let row=sqlx::query(&q).bind(id).bind(username).bind(role).fetch_optional(&self.pool).await.map_err(failure("账号授权检查失败"))?;
         match row{Some(r)=>Ok(r.try_get::<i64,_>("auth_epoch").map_err(failure("账号授权版本数据无效"))?==epoch),None=>Ok(false)}
     }
-    pub async fn account_policy(&self,id:i64,expected:i64,next:i64,password_hash:Option<&str>)->Result<(),String>{
+    pub async fn admin_account_policy(&self,actor:i64,id:i64,expected:i64,next:i64,password_hash:Option<&str>,action:&'static str)->Result<(),String>{
+        let mut tx=self.pool.begin().await.map_err(failure("账户管理事务失败"))?;
         let result=if let Some(hash)=password_hash{
             let q=self.sql("UPDATE users SET auth_epoch=?,password_hash=? WHERE id=? AND role='user' AND auth_epoch=?");
-            sqlx::query(&q).bind(next).bind(hash).bind(id).bind(expected).execute(&self.pool).await
+            sqlx::query(&q).bind(next).bind(hash).bind(id).bind(expected).execute(&mut *tx).await
         }else{
             let q=self.sql("UPDATE users SET auth_epoch=? WHERE id=? AND role='user' AND auth_epoch=?");
-            sqlx::query(&q).bind(next).bind(id).bind(expected).execute(&self.pool).await
+            sqlx::query(&q).bind(next).bind(id).bind(expected).execute(&mut *tx).await
         }.map_err(failure("账号管理操作失败"))?;
-        if result.rows_affected()!=1{return Err("账号状态已经变化或不是普通用户".into())}Ok(())
+        if result.rows_affected()!=1{return Err("账号状态已经变化或不是普通用户".into())}
+        self.append_event_tx(&mut tx,actor,action,&id.to_string(),"").await?;
+        tx.commit().await.map_err(failure("账户管理事务提交失败"))?;Ok(())
     }
     pub async fn update_user_password_hash(&self,id:i64,old:&str,new:&str)->Result<(),String>{
         let q=self.sql("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?");
@@ -209,6 +227,28 @@ impl Database {
         let q=self.sql("DELETE FROM devices WHERE device_id=?");
         sqlx::query(&q).bind(id).execute(&self.pool).await.map_err(failure("删除设备失败"))?;Ok(())
     }
+    // Only fixed action names and bounded IDs are recorded. No payloads, credentials or remote content.
+    async fn append_event_tx(&self,tx:&mut Transaction<'_,Any>,actor:i64,action:&'static str,target:&str,session:&str)->Result<(),String>{
+        if !matches!(action,"account_created"|"account_disabled"|"account_enabled"|"account_password_reset"|"config_change_requested"|"database_migration_requested"|"update_requested"|"control_connected"|"control_disconnected")||target.chars().count()>191||session.len()>36{return Err("审计字段无效".into())}
+        let q=self.sql("INSERT INTO audit_events(actor_id,action,target,session_id,created_at) VALUES (?,?,?,?,?)");
+        sqlx::query(&q).bind(actor).bind(action).bind(target).bind(session).bind(Utc::now().to_rfc3339()).execute(&mut **tx).await.map_err(failure("审计记录保存失败"))?;Ok(())
+    }
+    pub async fn append_event(&self,actor:i64,action:&'static str,target:&str,session:&str)->Result<(),String>{
+        let mut tx=self.pool.begin().await.map_err(failure("审计事务失败"))?;
+        self.append_event_tx(&mut tx,actor,action,target,session).await?;
+        tx.commit().await.map_err(failure("审计事务提交失败"))?;Ok(())
+    }
+    pub async fn audit_page(&self,before:Option<i64>,limit:u32)->Result<Vec<AuditRecord>,String>{
+        let max=i64::from(limit.clamp(1,100)+1);
+        let rows=if let Some(cursor)=before{
+            let q=self.sql("SELECT id,actor_id,action,target,session_id,created_at FROM audit_events WHERE id<? ORDER BY id DESC LIMIT ?");
+            sqlx::query(&q).bind(cursor).bind(max).fetch_all(&self.pool).await
+        }else{
+            let q=self.sql("SELECT id,actor_id,action,target,session_id,created_at FROM audit_events ORDER BY id DESC LIMIT ?");
+            sqlx::query(&q).bind(max).fetch_all(&self.pool).await
+        }.map_err(failure("读取审计记录失败"))?;
+        rows.into_iter().map(audit_row).collect::<Result<_,_>>().map_err(failure("审计记录格式错误"))
+    }
     async fn snapshot(&self)->Result<Snapshot,String>{
         let mut tx=self.pool.begin().await.map_err(failure("读取数据快照失败"))?;
         let snap=snapshot_tx(&mut tx).await?;
@@ -217,27 +257,32 @@ impl Database {
     /// Maintenance-only. Destination may contain schema but no user or device data.
     pub async fn migration_plan(&self,target:&Database)->Result<MigrationReport,String>{
         let src=self.snapshot().await?;let dst=target.snapshot().await?;
-        if !dst.users.is_empty()||!dst.devices.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
-        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),verified:false})
+        if !dst.users.is_empty()||!dst.devices.is_empty()||!dst.audit.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
+        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),audit_events:src.audit.len(),verified:false})
     }
     pub async fn migrate_to(&self,target:&Database)->Result<MigrationReport,String>{
         let src=self.snapshot().await?;
         let mut tx=target.pool.begin().await.map_err(failure("目标事务启动失败"))?;
         let dst=snapshot_tx(&mut tx).await?;
-        if !dst.users.is_empty()||!dst.devices.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
+        if !dst.users.is_empty()||!dst.devices.is_empty()||!dst.audit.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
         let uq=target.sql("INSERT INTO users(id,username,password_hash,role,created_at,auth_epoch) VALUES (?,?,?,?,?,?)");
         for (u,hash) in &src.users{sqlx::query(&uq).bind(u.id).bind(&u.username).bind(hash).bind(&u.role).bind(&u.created_at).bind(u.auth_epoch).execute(&mut *tx).await.map_err(failure("目标用户数据迁移失败，事务未提交"))?;}
         let dq=target.sql("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES (?,?,?,?,?,?,?,?,?)");
         for d in &src.devices{sqlx::query(&dq).bind(&d.device_id).bind(d.owner_id).bind(&d.name).bind(&d.remark).bind(&d.os).bind(&d.access_password).bind(&d.monitors_json).bind(&d.last_ip).bind(&d.last_seen).execute(&mut *tx).await.map_err(failure("目标设备数据迁移失败，事务未提交"))?;}
+        let aq=target.sql("INSERT INTO audit_events(id,actor_id,action,target,session_id,created_at) VALUES (?,?,?,?,?,?)");
+        for a in &src.audit{sqlx::query(&aq).bind(a.id).bind(a.actor_id).bind(&a.action).bind(&a.target).bind(&a.session_id).bind(&a.created_at).execute(&mut *tx).await.map_err(failure("审计记录迁移失败，事务未提交"))?;}
         let readback=snapshot_tx(&mut tx).await?;
         if readback!=src{return Err("迁移逐项一致性校验失败，事务未提交".into())}
         if target.kind==DbKind::Postgres&&!src.users.is_empty(){
             sqlx::query("SELECT setval(pg_get_serial_sequence('users','id'), MAX(id), true) FROM users").execute(&mut *tx).await.map_err(failure("目标用户 ID 序列校正失败"))?;
         }
+        if target.kind==DbKind::Postgres&&!src.audit.is_empty(){
+            sqlx::query("SELECT setval(pg_get_serial_sequence('audit_events','id'), MAX(id), true) FROM audit_events").execute(&mut *tx).await.map_err(failure("审计 ID 序列校正失败"))?;
+        }
         tx.commit().await.map_err(failure("目标数据提交失败，未切换数据库"))?;
         if target.snapshot().await?!=src{return Err("目标提交后复核失败，未切换数据库".into())}
         if self.snapshot().await?!=src{return Err("迁移期间源库发生变化，未切换数据库".into())}
-        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),verified:true})
+        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),audit_events:src.audit.len(),verified:true})
     }
 }
 const DEVICE_COLUMNS:&str="SELECT device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen FROM devices";
@@ -254,6 +299,7 @@ fn text_col(row:&AnyRow,col:&str)->Result<String,sqlx::Error>{
 }
 fn user_row(r:AnyRow)->Result<UserRecord,sqlx::Error>{Ok(UserRecord{id:r.try_get("id")?,username:text_col(&r,"username")?,role:text_col(&r,"role")?,created_at:text_col(&r,"created_at")?,auth_epoch:r.try_get("auth_epoch")?})}
 fn device_row(r:AnyRow)->Result<DeviceRecord,sqlx::Error>{Ok(DeviceRecord{device_id:text_col(&r,"device_id")?,owner_id:r.try_get("owner_id")?,name:text_col(&r,"name")?,remark:text_col(&r,"remark")?,os:text_col(&r,"os")?,access_password:text_col(&r,"access_password")?,monitors_json:text_col(&r,"monitors_json")?,last_ip:text_col(&r,"last_ip")?,last_seen:text_col(&r,"last_seen")?})}
+fn audit_row(r:AnyRow)->Result<AuditRecord,sqlx::Error>{Ok(AuditRecord{id:r.try_get("id")?,actor_id:r.try_get("actor_id")?,action:text_col(&r,"action")?,target:text_col(&r,"target")?,session_id:text_col(&r,"session_id")?,created_at:text_col(&r,"created_at")?})}
 async fn snapshot_tx(tx:&mut Transaction<'_,Any>)->Result<Snapshot,String>{
     let mut users=Vec::new();
     let rows=sqlx::query("SELECT id,username,password_hash,role,created_at,auth_epoch FROM users ORDER BY id").fetch_all(&mut **tx).await.map_err(failure("用户快照读取失败"))?;
@@ -261,7 +307,8 @@ async fn snapshot_tx(tx:&mut Transaction<'_,Any>)->Result<Snapshot,String>{
     let mut devices=sqlx::query(&format!("{DEVICE_COLUMNS} ORDER BY device_id")).fetch_all(&mut **tx).await.map_err(failure("设备快照读取失败"))?.into_iter().map(device_row).collect::<Result<Vec<_>,_>>().map_err(failure("设备快照格式错误"))?;
     // Compare one deterministic Rust ordering even when database collations differ.
     devices.sort_by(|a,b|a.device_id.cmp(&b.device_id));users.sort_by_key(|(u,_)|u.id);
-    Ok(Snapshot{users,devices})
+    let audit=sqlx::query("SELECT id,actor_id,action,target,session_id,created_at FROM audit_events ORDER BY id").fetch_all(&mut **tx).await.map_err(failure("审计快照读取失败"))?.into_iter().map(audit_row).collect::<Result<Vec<_>,_>>().map_err(failure("审计快照格式错误"))?;
+    Ok(Snapshot{users,devices,audit})
 }
 #[cfg(test)]
 mod tests{
@@ -270,11 +317,13 @@ mod tests{
         let owner=db.create_user("owner","test-hash","admin").await.unwrap();
         let dev=DeviceRecord{device_id:"test-device".into(),owner_id:Some(owner.id),name:"中文设备".into(),remark:"备注".into(),os:"Windows".into(),access_password:"not persisted".into(),monitors_json:"[]".into(),last_ip:"127.0.0.1".into(),last_seen:Utc::now().to_rfc3339()};
         db.upsert_device(&dev).await.unwrap();
-        let other=db.create_user("other","hash2","user").await.unwrap();
-        assert!(db.account_current(other.id,"other","user",0).await.unwrap());db.account_policy(other.id,0,-1,None).await.unwrap();assert!(!db.account_current(other.id,"other","user",0).await.unwrap());
+        let other=db.admin_create_user(owner.id,"other","hash2").await.unwrap();
+        assert!(db.account_current(other.id,"other","user",0).await.unwrap());db.admin_account_policy(owner.id,other.id,0,-1,None,"account_disabled").await.unwrap();assert!(!db.account_current(other.id,"other","user",0).await.unwrap());
         let mut forged=dev.clone();forged.owner_id=Some(other.id);assert!(db.upsert_device(&forged).await.is_err());
         assert_eq!(db.get_device(&dev.device_id).await.unwrap().unwrap().owner_id,Some(owner.id));
         assert_eq!(db.list_devices(Some(owner.id)).await.unwrap().len(),1);
+        let page=db.audit_page(None,1).await.unwrap();assert_eq!(page.len(),2);assert_eq!(page[0].action,"account_disabled");
+        assert_eq!(db.audit_page(Some(page[0].id),1).await.unwrap()[0].action,"account_created");
         (owner,dev)
     }
     #[tokio::test]async fn sqlite_lifecycle_and_migration(){
@@ -301,7 +350,10 @@ mod tests{
             assert_eq!(target.find_user_by_username("owner").await.unwrap().unwrap().password_hash,"test-hash");
             assert_eq!(target.get_device("test-device").await.unwrap().unwrap().name,"中文设备");
             let returned=Database::open(":memory:").await.unwrap();assert!(target.migrate_to(&returned).await.unwrap().verified);
-            assert!(target.create_user("new","test","user").await.unwrap().id>2);
+            let audit=target.audit_page(None,100).await.unwrap();assert_eq!(audit,returned.audit_page(None,100).await.unwrap());
+            assert_eq!(audit.len(),2);
+            assert!(target.admin_create_user(1,"new","test").await.unwrap().id>2);
+            assert!(target.audit_page(None,100).await.unwrap()[0].id>audit[0].id);
         }
     }
 }

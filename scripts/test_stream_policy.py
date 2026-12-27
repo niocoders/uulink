@@ -100,6 +100,16 @@ with tempfile.TemporaryDirectory() as tmp:
         assert update["max_fps"]==20 and update["max_quality"]==55 and update["max_bitrate_mbps"]==1
         assert host.recv()["policy"]==update
         assert viewer.recv()["policy"]==update
+        viewer.close();viewer=None
+        assert host.recv()["type"]=="viewer_left"
+        for _ in range(30):
+            events=request("/api/admin/audit",token=admin)["events"]
+            if any(e["action"]=="control_disconnected" for e in events):break
+            time.sleep(.1)
+        session=[e for e in events if e["action"].startswith("control_")]
+        assert [e["action"] for e in session]==["control_disconnected","control_connected"],session
+        assert all(e["target"]=="ci-device" and e["session_id"]==ready["viewer_id"] and e["actor_id"]==2 for e in session)
+        request("/api/admin/audit",token=token,expected=403)
     finally:
         if viewer:viewer.close()
         if host:host.close()

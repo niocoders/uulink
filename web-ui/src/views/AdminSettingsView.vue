@@ -38,7 +38,16 @@
       <div class="table-wrap"><table><thead><tr><th>ID</th><th>账号</th><th>权限角色</th><th>状态</th><th>创建日期</th><th>操作</th></tr></thead><tbody>
       <tr v-for="u in filteredUsers" :key="u.id"><td>{{u.id}}</td><td>{{u.username}}</td><td><span :class="['badge',u.role === 'admin' ? 'badge-online' : 'badge-offline']">{{u.role === 'admin' ? '全局管理员' : '普通用户'}}</span></td><td><span :class="['badge',u.auth_epoch<0?'badge-offline':'badge-online']">{{u.auth_epoch<0?'停用':'启用'}}</span></td><td>{{formatDate(u.created_at)}}</td><td><template v-if="u.role==='user'"><button class="btn btn-sm" :disabled="userBusy" @click="changeAccount(u,u.auth_epoch<0?'enable':'disable')">{{u.auth_epoch<0?'启用':'停用'}}</button> <button class="btn btn-sm" :disabled="userBusy" @click="resetTarget=u; resetPassword=''">重置密码</button></template><span v-else class="muted">受保护</span></td></tr>
       <tr v-if="!filteredUsers.length"><td colspan="6" class="muted">{{loaded?'没有符合条件的用户':'尚未加载数据'}}</td></tr></tbody></table></div>
-      <p class="muted">账号管理权限包括全局查看；创建、禁用、重置密码、角色变更和审计待通过独立安全接口实现。</p>
+      <p class="muted">管理员账号受保护，不允许在普通用户管理中修改角色。</p>
+    </section>
+    <section v-else-if="tab === 'audit'" class="card detail">
+      <div class="section-head"><div><h3>操作与会话审计</h3><p class="muted">仅保存必要元数据；不记录远程画面、键盘输入、剪贴板、文件内容或凭据。</p></div><button class="btn" :disabled="auditBusy" @click="loadAudit(false)">刷新</button></div>
+      <p v-if="auditError" class="notice error">{{auditError}}</p>
+      <div class="table-wrap"><table><thead><tr><th>时间</th><th>操作账号 ID</th><th>事件</th><th>目标</th><th>会话 ID</th></tr></thead><tbody>
+      <tr v-for="e in auditRows" :key="e.id"><td>{{formatDate(e.created_at)}}</td><td>{{e.actor_id}}</td><td>{{auditLabels[e.action] || e.action}}</td><td>{{e.target}}</td><td class="mono">{{e.session_id || '—'}}</td></tr>
+      <tr v-if="!auditRows.length"><td colspan="5" class="muted">{{auditLoaded?'暂无记录':'尚未读取记录'}}</td></tr></tbody></table></div>
+      <button v-if="auditNext" class="btn" style="margin-top:12px" :disabled="auditBusy" @click="loadAudit(true)">加载更早记录</button>
+      <p class="muted">配置、迁移与升级仅表示请求意图，不代表操作成功。会话事件代表服务端控制连接，并非远程画面已经传输；异常断电可能缺少结束记录。暂不包含 RDP 审计。</p>
     </section>
     <section v-else-if="tab === 'settings'" class="card detail">
       <h3>全局设置</h3><div class="cfg-grid">
@@ -76,7 +85,7 @@
       </div>
       <p class="muted">外部连接凭据请由运维人员安全保存在服务端 data/db-profiles 的 0600 私有配置文件中，本页面不收集或返回数据库密码。目标必须为空；准备步骤可能建立空表，不写源数据。</p>
       <button class="btn" :disabled="dbBusy || !targetProfile || dbState.maintenance_pending" @click="prepareDb">验证连接与准备空目标库</button>
-      <div v-if="dbPlan" class="notice" style="margin-top:12px">拟从 {{dbPlan.source}} 迁移 {{dbPlan.users}} 个用户、{{dbPlan.devices}} 台设备到 {{dbPlan.target}}。尚未复制或切换。</div>
+      <div v-if="dbPlan" class="notice" style="margin-top:12px">拟从 {{dbPlan.source}} 迁移 {{dbPlan.users}} 个用户、{{dbPlan.devices}} 台设备、{{dbPlan.audit_events}} 条审计记录到 {{dbPlan.target}}。尚未复制或切换。</div>
       <label v-if="dbState.engine !== 'sqlite'" style="display:flex;gap:8px;margin:14px 0"><input type="checkbox" v-model="backupConfirmed"/> 我已确认外部源库的独立一致性备份完成</label>
       <button class="btn btn-primary" style="margin-top:12px" :disabled="dbBusy || !dbPlan || !dbState.worker_enabled || dbState.maintenance_pending || (dbState.engine !== 'sqlite' && !backupConfirmed)" @click="startDbMigration">确认备份并迁移切换</button>
       <p class="muted">此为独立的停机运维操作。确认后重新验证目标并暂停新远控连接，迁移逐项核对，旧库及配置保留，启动健康检查失败时恢复原配置。</p>
@@ -88,8 +97,21 @@
 import { onMounted, onUnmounted, reactive, ref, computed, watch } from 'vue';
 import { apiRequest, formatDeviceCode, type DeviceItem } from '../api';
 const emit = defineEmits<{(e:'open-remote',payload:{deviceId:string;password:string;openFiles:boolean}):void;(e:'open-mstsc',payload:{deviceId:string;password:string}):void;(e:'toast',msg:string):void}>();
-const tabs = [{id:'overview', label:'平台总览'},{id:'devices',label:'设备管理'},{id:'users',label:'用户管理'},{id:'settings',label:'全局配置'},{id:'database',label:'数据库'},{id:'update',label:'系统更新'}];
+const tabs = [{id:'overview', label:'平台总览'},{id:'devices',label:'设备管理'},{id:'users',label:'用户管理'},{id:'settings',label:'全局配置'},{id:'database',label:'数据库'},{id:'update',label:'系统更新'},{id:'audit',label:'操作审计'}];
 const tab = ref('overview'), loading=ref(false), saving=ref(false), loaded=ref(false), loadError=ref(''), refreshed=ref(''), query=ref(''), userQuery=ref('');
+type AuditEvent={id:number;actor_id:number;action:string;target:string;session_id:string;created_at:string};
+const auditRows=ref<AuditEvent[]>([]),auditNext=ref<number|null>(null),auditBusy=ref(false),auditError=ref(''),auditLoaded=ref(false);
+const auditLabels:Record<string,string>={account_created:'创建账号',account_disabled:'停用账号',account_enabled:'启用账号',account_password_reset:'重置密码',config_change_requested:'请求修改全局配置',database_migration_requested:'请求迁移数据库',update_requested:'请求升级服务端',control_connected:'控制连接建立',control_disconnected:'控制连接结束'};
+async function loadAudit(older:boolean){
+  if(auditBusy.value||(older&&!auditNext.value))return;
+  auditBusy.value=true;auditError.value='';
+  try{
+    const data=await apiRequest<{events:AuditEvent[];next_before:number|null}>('/api/admin/audit?limit=50'+(older?'&before='+auditNext.value:''));
+    auditRows.value=older?[...auditRows.value,...data.events]:data.events;auditNext.value=data.next_before;auditLoaded.value=true;
+  }catch(e:any){auditError.value=e.message||'审计记录读取失败';}
+  finally{auditBusy.value=false;}
+}
+watch(tab,v=>{if(v==='audit')void loadAudit(false)});
 const overview = reactive({online_hosts:0,active_sessions:0,total_devices:0,total_users:0,db_mode:'sqlite',version:'',uptime_secs:0});
 const cfg = reactive({brand_name:'UULink 远程',public_url:'',allow_register:false,default_fps:60,default_quality:82,max_fps:120,max_quality:96,max_bitrate_mbps:50});
 const updateStatus=reactive({enabled:false,database_supported:false,running_version:'',latest:'',state:'idle',signed:false,message:'',notes:'',active_sessions:null as number|null});
@@ -110,7 +132,7 @@ async function startServerUpdate(){
 watch(tab,v=>{if(updateTimer)window.clearInterval(updateTimer);if(v==='update'){void loadUpdateStatus();updateTimer=window.setInterval(loadUpdateStatus,3000)}});
 onUnmounted(()=>{if(updateTimer)window.clearInterval(updateTimer)});
 const dbState=reactive({engine:'unknown',profile:'',profiles:[] as Array<{name:string;engine:string}>,worker_enabled:false,maintenance_pending:false,migration:{} as Record<string,any>});
-const targetEngine=ref('sqlite'),targetProfile=ref(''),backupConfirmed=ref(false),dbPlan=ref<{source:string;target:string;users:number;devices:number}|null>(null),dbBusy=ref(false),dbError=ref('');
+const targetEngine=ref('sqlite'),targetProfile=ref(''),backupConfirmed=ref(false),dbPlan=ref<{source:string;target:string;users:number;devices:number;audit_events:number}|null>(null),dbBusy=ref(false),dbError=ref('');
 const dbProfiles=computed(()=>dbState.profiles.filter(p=>p.engine===targetEngine.value));let dbTimer:number|undefined;
 function resetDbPlan(){targetProfile.value='';dbPlan.value=null;backupConfirmed.value=false;}
 async function loadDbStatus(){if(dbBusy.value)return;dbBusy.value=true;try{Object.assign(dbState,await apiRequest('/api/admin/database/status'));dbError.value=''}catch(e:any){dbError.value=e.message||'无法读取数据库状态'}finally{dbBusy.value=false}}

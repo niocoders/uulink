@@ -49,6 +49,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/admin/database/plan", post(database::plan))
         .route("/api/admin/database/start", post(database::start))
         .route("/api/admin/devices", get(admin::list_all_devices))
+        .route("/api/admin/audit",get(admin::audit))
         // 高速信令与二进制帧中继 WebSocket
         .route("/ws/host/:device_id", get(relay::ws_host))
         .route("/ws/control/:device_id", get(relay::ws_control))

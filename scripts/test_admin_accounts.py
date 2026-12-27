@@ -62,7 +62,17 @@ with tempfile.TemporaryDirectory() as tmp:
         login("ci-user",user_pw,401)
         new_token=login("ci-user",new_pw)
         request("/api/auth/me",200,token=new_token)
+        request("/api/admin/audit",403,token=new_token)
+        request("/api/admin/audit?before=0",400,token=admin)
         request(endpoint,200,{"action":"disable"},admin)
+        request("/api/admin/audit",401)
+        events=request("/api/admin/audit?limit=2",200,token=admin)
+        assert len(events["events"])==2 and events["next_before"]
+        assert events["events"][0]["action"]=="account_disabled"
+        older=request("/api/admin/audit?limit=100&before="+str(events["next_before"]),200,token=admin)
+        assert {x["action"] for x in older["events"]}=={"account_enabled","account_disabled","account_created"}
+        assert all(x["actor_id"]==1 and x["target"]==str(user_id) for x in events["events"]+older["events"])
+        assert all(pw not in json.dumps(events)+json.dumps(older) for pw in (admin_pw,user_pw,new_pw))
     finally:
         stop(proc)
     proc=launch()
@@ -73,6 +83,7 @@ with tempfile.TemporaryDirectory() as tmp:
         request(endpoint,200,{"action":"enable"},admin)
         request("/api/auth/me",401,token=new_token)
         request("/api/auth/me",200,token=login("ci-user",new_pw))
+        assert len(request("/api/admin/audit",200,token=admin)["events"])==6
     finally:
         stop(proc)
 print("isolated admin/account lifecycle and persisted revocation passed")

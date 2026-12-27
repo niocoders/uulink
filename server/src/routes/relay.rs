@@ -269,6 +269,12 @@ async fn handle_control_socket(
     }
 
     let viewer_id = Uuid::new_v4().to_string();
+    let actor=claims.expect("allowed implies authenticated claims").sub;
+    let db=match state.require_db().await{Ok(db)=>db,Err(_)=>return};
+    if db.append_event(actor,"control_connected",&device_id,&viewer_id).await.is_err(){
+        let _=ws_tx.send(Message::Text(json!({"type":"error","message":"审计记录服务不可用，请稍后连接"}).to_string())).await;
+        return;
+    }
     let (tx, mut rx) = ws_queue();
     host_viewers.insert(viewer_id.clone(), tx.clone());
     drop(gate);
@@ -348,6 +354,7 @@ async fn handle_control_socket(
         }
     }
 
+    let _gate=state.update_gate.lock().await;
     host_viewers.remove(&viewer_id);
     let _ = host_tx.send(Message::Text(
         json!({
@@ -358,4 +365,7 @@ async fn handle_control_socket(
         .to_string(),
     ));
     send_task.abort();
+    if db.append_event(actor,"control_disconnected",&device_id,&viewer_id).await.is_err(){
+        tracing::warn!("远控连接结束审计记录保存失败");
+    }
 }
