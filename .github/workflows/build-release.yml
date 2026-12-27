@@ -87,17 +87,17 @@ jobs:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Web UI dependencies & install Tauri CLI
-        shell: bash
+      - name: Build Web UI for Tauri
+        working-directory: web-ui
         run: |
-          npm --prefix web-ui install
-          cargo install tauri-cli --version "^2" --locked
+          npm install
+          npm run build
 
       - name: Build Windows Tauri v2 installer
         working-directory: client
         shell: bash
         run: |
-          cargo tauri build --bundles nsis,msi
+          npx --yes @tauri-apps/cli@2 build --bundles nsis,msi
           mkdir -p ../win-artifacts
           find target/release/bundle -type f \( -name "*.exe" -o -name "*.msi" \) -exec cp -v {} ../win-artifacts/ \;
           ls -lh ../win-artifacts/
@@ -135,15 +135,16 @@ jobs:
             libpipewire-0.3-dev \
             libclang-dev
 
-      - name: Install Web UI dependencies & Tauri CLI
+      - name: Build Web UI for Tauri
+        working-directory: web-ui
         run: |
-          npm --prefix web-ui install
-          cargo install tauri-cli --version "^2" --locked
+          npm install
+          npm run build
 
       - name: Build Linux Tauri v2 package (.deb)
         working-directory: client
         run: |
-          cargo tauri build --bundles deb
+          npx --yes @tauri-apps/cli@2 build --bundles deb
           mkdir -p ../linux-artifacts
           find target/release/bundle -type f \( -name "*.deb" -o -name "*.AppImage" \) -exec cp -v {} ../linux-artifacts/ \;
           ls -lh ../linux-artifacts/
