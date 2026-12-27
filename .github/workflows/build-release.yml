@@ -4,13 +4,17 @@ on:
   workflow_dispatch:
     inputs:
       server_url:
-        description: "可选：客户端预置的自建服务端地址（如 https://desk.example.com，留空可在客户端登录页填写）"
+        description: "可选：客户端预置的自建服务端地址（如 https://desk.example.com，留空可在客户端设置中填写）"
         required: false
         default: ""
       release_tag:
-        description: "发布到 GitHub Releases 的版本号（如 v0.1.0；留空则仅上传构建产物）"
+        description: "发布到 GitHub Releases 的版本号（如 v0.2.0；留空则仅上传构建产物）"
         required: false
         default: ""
+      only_linux_server:
+        description: "仅快速编译并热更新 Linux 静态服务端二进制（true/false）"
+        required: false
+        default: "false"
   push:
     tags:
       - "v*"
@@ -20,7 +24,7 @@ permissions:
 
 jobs:
   build-server-linux:
-    name: Server (Linux x86_64)
+    name: Server (Linux x86_64 Static MUSL)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,6 +32,13 @@ jobs:
         with:
           node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Install musl-tools for 100% static binary (CentOS 7 / Alibaba Cloud Linux / Ubuntu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
 
       - name: Build embedded Web UI
         working-directory: web-ui
@@ -35,12 +46,13 @@ jobs:
           npm install
           npm run build
 
-      - name: Run Rust unit tests & build release server
+      - name: Run Rust unit tests & build static musl release server
         working-directory: server
         run: |
           cargo test
-          cargo build --release
-          cp target/release/uulink-server ../uulink-server-linux-x86_64
+          cargo build --release --target x86_64-unknown-linux-musl
+          cp target/x86_64-unknown-linux-musl/release/uulink-server ../uulink-server-linux-x86_64
+          file ../uulink-server-linux-x86_64
           ls -lh ../uulink-server-linux-x86_64
 
       - uses: actions/upload-artifact@v4
@@ -50,6 +62,7 @@ jobs:
 
   build-server-windows:
     name: Server (Windows x86_64)
+    if: ${{ inputs.only_linux_server != 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -77,6 +90,7 @@ jobs:
 
   build-client-windows:
     name: Client (Windows x64 Tauri v2)
+    if: ${{ inputs.only_linux_server != 'true' }}
     runs-on: windows-latest
     env:
       VITE_SERVER_URL: ${{ inputs.server_url || vars.VITE_SERVER_URL || '' }}
@@ -109,6 +123,7 @@ jobs:
 
   build-client-linux:
     name: Client (Linux x64 Tauri v2)
+    if: ${{ inputs.only_linux_server != 'true' }}
     runs-on: ubuntu-latest
     env:
       VITE_SERVER_URL: ${{ inputs.server_url || vars.VITE_SERVER_URL || '' }}
@@ -160,7 +175,7 @@ jobs:
     name: Publish GitHub Release
     needs: [build-server-linux, build-server-windows, build-client-windows, build-client-linux]
     runs-on: ubuntu-latest
-    if: ${{ always() && !cancelled() && needs.build-server-linux.result == 'success' && needs.build-server-windows.result == 'success' && needs.build-client-windows.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') }}
+    if: ${{ always() && !cancelled() && needs.build-server-linux.result == 'success' && (inputs.only_linux_server == 'true' || (needs.build-server-windows.result == 'success' && needs.build-client-windows.result == 'success')) && (startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '') }}
     steps:
       - uses: actions/download-artifact@v4
         with:

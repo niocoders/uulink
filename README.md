@@ -25,18 +25,19 @@
 
 ---
 
-## 一、服务端 3 秒一键安装（Linux，1核 512M 即可流畅运行）
+## 一、服务端 3 秒一键安装（Linux 全发行版通用，1核 512M 即可流畅运行）
 
+> **国内云服务器（阿里云 / 腾讯云 / 华为云，强烈推荐直接复制下面这条，全程走镜像加速）：**
+```bash
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/niocoders/uulink/main/install-server.sh | sudo MIRROR_PREFIX=https://gh-proxy.com/ bash
+```
+
+> **海外服务器：**
 ```bash
 curl -fsSL https://raw.githubusercontent.com/niocoders/uulink/main/install-server.sh | sudo bash
 ```
 
-> 国内服务器可加镜像前缀：
-> ```bash
-> curl -fsSL https://raw.githubusercontent.com/niocoders/uulink/main/install-server.sh | sudo MIRROR_PREFIX=https://gh-proxy.com/ bash
-> ```
-
-安装启动后，直接用浏览器打开 **`http://你的服务器IP:9527`**，按网页引导点 **「⚡ 一键自动安装」** 或 **「⚙️ 自定义配置」** 即可完成全部配置！
+> ⚠️ **云服务器必看**：安装完成后，请务必在阿里云/腾讯云控制台 **「安全组 → 入方向」** 放行 **TCP `9527`** 端口（以及 MSTSC 穿透所需的 **TCP `13389-13489`** 端口），然后在浏览器打开 **`http://你的公网IP:9527`** 即可！
 
 ### Docker 单容器部署（可选）
 ```bash
