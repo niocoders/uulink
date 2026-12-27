@@ -4,9 +4,7 @@
   "version": "0.1.0",
   "identifier": "com.niocoders.uulink",
   "build": {
-    "beforeDevCommand": "npm --prefix ../web-ui run dev",
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm --prefix ../web-ui run build",
     "frontendDist": "../web-ui/dist"
   },
   "app": {
