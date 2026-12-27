@@ -52,6 +52,7 @@ async fn handle_host_socket(
     device_id: String,
     q: HostQuery,
 ) {
+    let conn_id = Uuid::new_v4().to_string();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     let viewers = Arc::new(DashMap::new());
@@ -92,6 +93,7 @@ async fn handle_host_socket(
     state.hosts.insert(
         device_id.clone(),
         OnlineHost {
+            conn_id: conn_id.clone(),
             device_id: device_id.clone(),
             name: host_name.clone(),
             os: host_os.clone(),
@@ -167,12 +169,17 @@ async fn handle_host_socket(
         }
     }
 
-    // 通知所有控制端主机离线
-    let offline_msg = json!({ "type": "host_offline", "device_id": device_id }).to_string();
-    for v in viewers.iter() {
-        let _ = v.value().send(Message::Text(offline_msg.clone()));
+    // 仅当在线表中仍是当前这条连接时才移除，防止旧连接断开误删新重连的主机！
+    let removed = state
+        .hosts
+        .remove_if(&device_id, |_, h| h.conn_id == conn_id)
+        .is_some();
+    if removed {
+        let offline_msg = json!({ "type": "host_offline", "device_id": device_id }).to_string();
+        for v in viewers.iter() {
+            let _ = v.value().send(Message::Text(offline_msg.clone()));
+        }
     }
-    state.hosts.remove(&device_id);
     send_task.abort();
 }
 
@@ -191,6 +198,7 @@ async fn handle_control_socket(
     device_id: String,
     q: ControlQuery,
 ) {
+    let conn_id = Uuid::new_v4().to_string();
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let Some(host_ref) = state.hosts.get(&device_id) else {

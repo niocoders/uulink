@@ -398,17 +398,7 @@ async function saveAndApplyServer() {
   activeServerUrl.value = getServerBaseUrl();
   hasCustom.value = hasCustomServer();
 
-  // 桌面端同步重启后台被控守护协程，立即指向新服务器！
-  if (isDesktop) {
-    const info = await desktopBridge.getHostInfo().catch(() => null);
-    if (info) {
-      await desktopBridge.startHostAgent({
-        serverUrl: activeServerUrl.value,
-        token: getToken(),
-        accessPassword: info.access_password,
-      });
-    }
-  }
+  // 交由 App.vue 的 bootstrap() 统一校验并重启一次后台被控协程，避免重复重连
   emit('toast', `服务器地址已保存为 ${activeServerUrl.value}`);
   emit('server-saved');
 }

@@ -25,6 +25,7 @@ pub struct MonitorInfo {
 
 #[derive(Clone)]
 pub struct OnlineHost {
+    pub conn_id: String,
     pub device_id: String,
     pub name: String,
     pub os: String,
