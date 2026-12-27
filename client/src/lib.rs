@@ -1,3 +1,5 @@
+#[path = "../../shared/realtime_queue.rs"]
+mod realtime_queue;
 mod capture;
 mod files;
 mod host_agent;

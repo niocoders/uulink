@@ -1,4 +1,5 @@
 use crate::capture::{capture_jpeg, list_monitors};
+use crate::realtime_queue::{Delivery,QueueSender};
 use crate::files::{list_dir, read_file_b64, write_file_b64};
 use crate::input::{handle_key, handle_key_combo, handle_mouse_button, handle_mouse_move, handle_mouse_wheel};
 use crate::p2p::P2pManager;
@@ -16,6 +17,15 @@ use tauri::AppHandle;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+#[derive(Clone)]
+struct HostOutput(QueueSender<Message,Vec<u8>>);
+impl HostOutput{
+    fn send(&self,msg:Message)->Result<(),()>{
+        let bytes=match &msg{Message::Text(s)=>s.len(),Message::Binary(b)|Message::Ping(b)|Message::Pong(b)=>b.len(),_=>128};
+        self.0.send(msg,bytes)
+    }
+    fn frame(&self,frame:Vec<u8>)->Result<(),()>{self.0.frame(frame)}
+}
 pub struct HostAgentConfig {
     pub server_url: String,
     pub device_id: String,
@@ -62,7 +72,8 @@ pub async fn run_host_agent(
         };
 
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+        let (reliable, mut out_rx) = crate::realtime_queue::queue();
+        let out_tx=HostOutput(reliable);
 
         // 上报显示器列表
         let monitors = list_monitors();
@@ -93,13 +104,15 @@ pub async fn run_host_agent(
 
         // 发送协程
         let stop_send = stop_flag.clone();
-        let send_task = tokio::spawn(async move {
+        let mut send_task = tokio::spawn(async move {
             while !stop_send.load(Ordering::Relaxed) {
                 match tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
-                    Ok(Some(msg)) => {
-                        if ws_tx.send(msg).await.is_err() {
-                            break;
-                        }
+                    Ok(Some(delivery)) => {
+                        let result=match delivery{
+                            Delivery::Reliable(queued)=>tokio::time::timeout(Duration::from_secs(8),ws_tx.send(queued.message)).await,
+                            Delivery::Frame(frame)=>tokio::time::timeout(Duration::from_secs(8),ws_tx.send(Message::Binary(frame))).await,
+                        };
+                        if !matches!(result,Ok(Ok(()))){break;}
                     }
                     Ok(None) => break,
                     Err(_) => {}
@@ -135,11 +148,11 @@ pub async fn run_host_agent(
                     .ok()
                     .and_then(|r| r.ok());
 
-                if let Some(jpeg) = frame_res {
+                if let Some(jpeg) = frame_res.filter(|frame|frame.len()<=16*1024*1024) {
                     // 优先通过 P2P UDP DataChannel 直传；仅在仍有非 P2P 控制端时走服务端中继
                     let p2p_sent = p2p_stream.broadcast_frame(&jpeg).await;
                     if total_viewers > p2p_sent {
-                        if tx_stream.send(Message::Binary(jpeg)).is_err() {
+                        if tx_stream.frame(jpeg).is_err() {
                             break;
                         }
                     }
@@ -168,6 +181,7 @@ pub async fn run_host_agent(
         // 接收并执行来自控制端的全部高优先级指令（同时监听 WebSocket 信令与 P2P UDP ctrl 通道）
         while !stop_flag.load(Ordering::Relaxed) {
             let incoming_txt: Option<(String, String)> = tokio::select! {
+                _ = &mut send_task => break,
                 p2p_msg = p2p_ctrl_rx.recv() => {
                     p2p_msg
                 }

@@ -326,7 +326,10 @@ let pc: RTCPeerConnection | null = null;
 let ctrlDc: RTCDataChannel | null = null;
 let framesDc: RTCDataChannel | null = null;
 let pendingIce: RTCIceCandidateInit[] = [];
-const frameBuckets = new Map<number, { total: number; received: number; parts: Uint8Array[] }>();
+const frameBuckets = new Map<number, { total: number; received: number; parts: Uint8Array[]; started: number; bytes: number }>();
+let lastP2pFrame: number | null = null;
+let lastP2pAt = 0;
+function newerFrame(a:number,b:number){const diff=(a-b)>>>0;return diff!==0 && diff<0x80000000;}
 
 let pingTimer: number | undefined;
 let fpsCounter = 0;
@@ -377,25 +380,36 @@ function handleP2pFrameChunk(buf: ArrayBuffer) {
   const totalChunks = dv.getUint16(6, false);
   if (totalChunks === 0 || totalChunks > 1100 || chunkIdx >= totalChunks || buf.byteLength > 15008) return;
 
+  // Reject late frames after a newer frame was completed; wrap-safe uint32 comparison.
+  if(lastP2pFrame!==null && !newerFrame(frameId,lastP2pFrame))return;
+  const now=performance.now();
+  for(const [id,b] of frameBuckets)if(now-b.started>750)frameBuckets.delete(id);
   let bucket = frameBuckets.get(frameId);
   if (!bucket) {
-    if (frameBuckets.size > 6) {
+    if (frameBuckets.size >= 6) {
       const oldest = frameBuckets.keys().next().value;
       if (oldest !== undefined) frameBuckets.delete(oldest);
     }
     bucket = {
       total: totalChunks,
       received: 0,
+      started: now,
+      bytes: 0,
       parts: new Array<Uint8Array>(totalChunks),
     };
     frameBuckets.set(frameId, bucket);
   }
+  if(bucket.total!==totalChunks){frameBuckets.delete(frameId);return;}
   if (!bucket.parts[chunkIdx]) {
+    bucket.bytes+=buf.byteLength-8;
+    if(bucket.bytes>16*1024*1024){frameBuckets.delete(frameId);return;}
     bucket.parts[chunkIdx] = new Uint8Array(buf, 8);
     bucket.received += 1;
   }
   if (bucket.received === bucket.total) {
     frameBuckets.delete(frameId);
+    lastP2pFrame=frameId;lastP2pAt=performance.now();transportMode.value="p2p";
+    for(const id of frameBuckets.keys())if(!newerFrame(id,frameId))frameBuckets.delete(id);
     renderFrame(new Blob(bucket.parts as BlobPart[], { type: 'image/jpeg' }));
   }
 }
@@ -403,6 +417,7 @@ function handleP2pFrameChunk(buf: ArrayBuffer) {
 function closeP2p() {
   transportMode.value = 'relay';
   frameBuckets.clear();
+  lastP2pFrame=null;lastP2pAt=0;
   pendingIce = [];
   if (ctrlDc) {
     try { ctrlDc.close(); } catch {}
@@ -456,7 +471,6 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
     framesDc = pc.createDataChannel('frames', { ordered: false, maxRetransmits: 0 });
     framesDc.binaryType = 'arraybuffer';
     framesDc.onopen = () => {
-      transportMode.value = 'p2p';
       emit('toast', '已建立 WebRTC 连接；实际直连或 TURN 以网络统计为准');
     };
     framesDc.onclose = () => {
@@ -724,6 +738,9 @@ onMounted(() => {
 
   ws.onmessage = (ev) => {
     if (ev.data instanceof Blob) {
+      // Mixed transport hosts may send duplicate relay frames. Fall back if P2P stops delivering.
+      if(lastP2pAt>0 && performance.now()-lastP2pAt<1500)return;
+      transportMode.value="relay";
       renderFrame(ev.data);
       return;
     }

@@ -53,6 +53,7 @@ impl P2pManager {
 
     /// 通过 P2P UDP DataChannel 向所有已打洞直连的控制端推送视频帧（8 字节分片头，0 服务器带宽！）
     pub async fn broadcast_frame(&self, jpeg: &[u8]) -> usize {
+        if jpeg.is_empty()||jpeg.len()>16*1024*1024{return 0;}
         let channels: Vec<Arc<RTCDataChannel>> = {
             let Ok(map) = self.peers.lock() else {
                 return 0;
@@ -68,7 +69,9 @@ impl P2pManager {
         }
 
         let frame_id = self.frame_seq.fetch_add(1, Ordering::Relaxed);
-        let total_chunks = ((jpeg.len() + P2P_CHUNK_SIZE - 1) / P2P_CHUNK_SIZE).max(1) as u16;
+        let chunks=(jpeg.len()+P2P_CHUNK_SIZE-1)/P2P_CHUNK_SIZE;
+        if chunks==0||chunks>1100{return 0;}
+        let total_chunks=chunks as u16;
         let mut sent_peers = 0usize;
 
         for dc in channels {

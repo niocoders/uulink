@@ -1,6 +1,8 @@
 use crate::auth::{can_control_device, authenticate_token};
 use crate::db::DeviceRecord;
-use crate::state::{AppState, MonitorInfo, OnlineHost};
+use crate::state::{AppState, MonitorInfo, OnlineHost, ws_queue};
+use crate::realtime_queue::Delivery;
+use std::time::Duration;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -14,7 +16,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
-use tokio::sync::mpsc;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
@@ -54,7 +55,7 @@ async fn handle_host_socket(
 ) {
     let conn_id = Uuid::new_v4().to_string();
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (tx, mut rx) = ws_queue();
     let viewers = Arc::new(DashMap::new());
 
     let host_name = if q.name.trim().is_empty() {
@@ -113,21 +114,23 @@ async fn handle_host_socket(
     );
 
     drop(gate);
-    let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
-                break;
-            }
+    let mut send_task = tokio::spawn(async move {
+        while let Some(delivery) = rx.recv().await {
+            let result=match delivery{
+                Delivery::Reliable(queued)=>tokio::time::timeout(Duration::from_secs(8),ws_tx.send(queued.message)).await,
+                Delivery::Frame(frame)=>tokio::time::timeout(Duration::from_secs(8),ws_tx.send(Message::Binary((*frame).clone()))).await,
+            };
+            if !matches!(result,Ok(Ok(()))){break;}
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    while let Some(Ok(msg)) = tokio::select! { message=ws_rx.next()=>message, _=&mut send_task=>None } {
         match msg {
             Message::Binary(bin) => {
-                // 高速零解析转发视频帧到所有已连接控制端
-                for v in viewers.iter() {
-                    let _ = v.value().send(Message::Binary(bin.clone()));
-                }
+                // One shared latest frame, not an unbounded per-viewer video queue.
+                if bin.len()>16*1024*1024 { continue; }
+                let frame=Arc::new(bin);
+                for v in viewers.iter() { let _=v.value().frame(frame.clone()); }
             }
             Message::Text(txt) => {
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
@@ -244,7 +247,7 @@ async fn handle_control_socket(
     }
 
     let viewer_id = Uuid::new_v4().to_string();
-    let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
+    let (tx, mut rx) = ws_queue();
     host_viewers.insert(viewer_id.clone(), tx.clone());
     drop(gate);
 
@@ -272,15 +275,17 @@ async fn handle_control_socket(
         .to_string(),
     ));
 
-    let send_task = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            if ws_tx.send(msg).await.is_err() {
-                break;
-            }
+    let mut send_task = tokio::spawn(async move {
+        while let Some(delivery) = rx.recv().await {
+            let result=match delivery{
+                Delivery::Reliable(queued)=>tokio::time::timeout(Duration::from_secs(8),ws_tx.send(queued.message)).await,
+                Delivery::Frame(frame)=>tokio::time::timeout(Duration::from_secs(8),ws_tx.send(Message::Binary((*frame).clone()))).await,
+            };
+            if !matches!(result,Ok(Ok(()))){break;}
         }
     });
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    while let Some(Ok(msg)) = tokio::select! { message=ws_rx.next()=>message, _=&mut send_task=>None } {
         match msg {
             Message::Text(txt) => {
                 if let Ok(mut val) = serde_json::from_str::<Value>(&txt) {
