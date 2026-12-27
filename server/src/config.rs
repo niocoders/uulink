@@ -1,4 +1,5 @@
 use rand::Rng;
+use crate::stream_policy::StreamPolicy;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
@@ -32,6 +33,10 @@ pub struct ServerConfig {
     pub default_fps: u32,
     pub default_quality: u8,
     pub max_bitrate_mbps: u32,
+    #[serde(default="default_max_fps")]
+    pub max_fps: u32,
+    #[serde(default="default_max_quality")]
+    pub max_quality: u8,
     pub ice_servers: Vec<IceServerConfig>,
 }
 
@@ -51,6 +56,8 @@ impl Default for ServerConfig {
             default_fps: 60,
             default_quality: 82,
             max_bitrate_mbps: 50,
+            max_fps: default_max_fps(),
+            max_quality: default_max_quality(),
             ice_servers: vec![
                 IceServerConfig {
                     urls: "stun:stun.qq.com:3478".to_string(),
@@ -70,6 +77,12 @@ impl Default for ServerConfig {
             ],
         }
     }
+}
+
+fn default_max_fps()->u32{120}
+fn default_max_quality()->u8{96}
+impl ServerConfig{
+    pub fn stream_policy(&self)->StreamPolicy{StreamPolicy{default_fps:self.default_fps,default_quality:self.default_quality,max_fps:self.max_fps,max_quality:self.max_quality,max_bitrate_mbps:self.max_bitrate_mbps}.normalized()}
 }
 
 pub fn generate_random_hex(bytes_len: usize) -> String {

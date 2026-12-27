@@ -113,6 +113,10 @@ async fn handle_host_socket(
         },
     );
 
+    {
+        let cfg=state.config.read().await;
+        let _=tx.send(Message::Text(json!({"type":"stream_policy","policy":cfg.stream_policy()}).to_string()));
+    }
     drop(gate);
     let mut send_task = tokio::spawn(async move {
         while let Some(delivery) = rx.recv().await {
@@ -164,6 +168,7 @@ async fn handle_host_socket(
                         ));
                         continue;
                     }
+                    if matches!(msg_type,"stream_policy"|"session_ready"|"viewer_joined"|"viewer_left"|"rdp_open"){continue;}
                     // 定向或广播转发给控制端（文件列表、剪贴板、WebRTC 信令、隐私屏状态、统计数据）
                     if let Some(target_viewer) = val.get("viewer_id").and_then(|v| v.as_str()) {
                         if let Some(v_tx) = viewers.get(target_viewer) {
@@ -251,7 +256,9 @@ async fn handle_control_socket(
     host_viewers.insert(viewer_id.clone(), tx.clone());
     drop(gate);
 
-    let ice_servers = state.config.read().await.ice_servers.clone();
+    let cfg=state.config.read().await;
+    let ice_servers=cfg.ice_servers.clone();
+    let stream_policy=cfg.stream_policy();
     let _ = tx.send(Message::Text(
         json!({
             "type": "session_ready",
@@ -260,11 +267,13 @@ async fn handle_control_socket(
             "host_name": host_name,
             "host_os": host_os,
             "monitors": host_monitors,
-            "ice_servers": ice_servers
+            "ice_servers": ice_servers,
+            "stream_policy":stream_policy
         })
         .to_string(),
     ));
 
+    drop(cfg);
     // 通知被控端启动实时推流
     let _ = host_tx.send(Message::Text(
         json!({
@@ -295,6 +304,17 @@ async fn handle_control_socket(
                             json!({ "type": "pong", "ts": ts }).to_string(),
                         ));
                         continue;
+                    }
+                    let kind=val.get("type").and_then(|v|v.as_str()).unwrap_or("");
+                    // Only controller-originated messages may enter the host control channel.
+                    // Never forward forged server lifecycle, policy or tunnel messages.
+                    if !matches!(kind,"p2p_offer"|"p2p_ice"|"stream_config"|"mouse_move"|"mouse_down"|"mouse_up"|"mouse_wheel"|"key_down"|"key_up"|"key_combo"|"privacy_screen"|"clipboard_get"|"clipboard_set"|"file_list"|"file_upload"|"file_download"){continue;}
+                    if kind=="stream_config"{
+                        let cfg=state.config.read().await;
+                        let p=cfg.stream_policy();
+                        let(fps,quality,scale)=p.request(val.get("fps").and_then(|v|v.as_u64()).unwrap_or(p.default_fps as u64),val.get("quality").and_then(|v|v.as_u64()).unwrap_or(p.default_quality as u64),val.get("scale").and_then(|v|v.as_f64()).unwrap_or(1.0));
+                        val["fps"]=json!(fps);val["quality"]=json!(quality);val["scale"]=json!((scale as f64)/100.0);
+                        drop(cfg);
                     }
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("viewer_id".to_string(), json!(viewer_id));

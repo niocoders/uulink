@@ -332,9 +332,10 @@ const hostInfo = ref<HostInfo | null>(null);
 const updateStatus = ref<UpdateStatus | null>(null);
 const checkingUpdate = ref(false);
 const newAccessPwd = ref('');
-const defaultPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
+const defaultPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'server_default');
 
 const presets = [
+  { key: 'server_default', title: '服务端默认策略', desc: '由全局管理员设置默认帧率、JPEG 画质及单源视频负载预算；会话中可切换。' },
   {
     key: 'office444',
     title: '办公高画质（目标 60 FPS）',

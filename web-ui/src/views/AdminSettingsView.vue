@@ -45,9 +45,12 @@
         <div><label class="field-label">品牌名称</label><input v-model="cfg.brand_name" class="input"/></div>
         <div><label class="field-label">服务地址</label><input v-model="cfg.public_url" class="input" placeholder="https://desk.example.com"/></div>
         <div><label class="field-label">注册策略</label><select v-model="cfg.allow_register" class="select"><option :value="true">开放注册</option><option :value="false">关闭自助注册</option></select></div>
-        <div><label class="field-label">默认目标帧率（策略值）</label><input v-model.number="cfg.default_fps" type="number" min="15" max="120" class="input"/></div>
-        <div><label class="field-label">默认画质（策略值）</label><input v-model.number="cfg.default_quality" type="number" min="35" max="96" class="input"/></div>
-      </div><p class="muted">帧率和画质是保存的默认策略，不代表实际测得性能；老客户端及已有会话可能不应用新值。</p>
+        <div><label class="field-label">默认目标帧率</label><input v-model.number="cfg.default_fps" type="number" min="10" max="120" class="input"/></div>
+        <div><label class="field-label">默认 JPEG 画质</label><input v-model.number="cfg.default_quality" type="number" min="35" max="96" class="input"/></div>
+        <div><label class="field-label">最高目标帧率（FPS）</label><input v-model.number="cfg.max_fps" type="number" min="10" max="120" class="input"/></div>
+        <div><label class="field-label">最高 JPEG 画质</label><input v-model.number="cfg.max_quality" type="number" min="35" max="96" class="input"/></div>
+        <div><label class="field-label">单源视频负载预算（Mbps）</label><input v-model.number="cfg.max_bitrate_mbps" type="number" min="1" max="500" class="input"/></div>
+      </div><p class="muted">限制会下发给兼容客户端；过大 JPEG 帧将自动降低画质/分辨率及发送频率。该预算为单源编码数据，不含多人重复传输、协议开销或实际网络带宽。旧客户端需要更新。</p>
       <button class="btn btn-primary" :disabled="saving || !loaded" @click="saveConfig">{{saving?'保存中…':'保存全局配置'}}</button>
     </section>
     <section v-else-if="tab === 'update'" class="card detail">
@@ -87,7 +90,7 @@ const emit = defineEmits<{(e:'open-remote',payload:{deviceId:string;password:str
 const tabs = [{id:'overview', label:'平台总览'},{id:'devices',label:'设备管理'},{id:'users',label:'用户管理'},{id:'settings',label:'全局配置'},{id:'database',label:'数据库'},{id:'update',label:'系统更新'}];
 const tab = ref('overview'), loading=ref(false), saving=ref(false), loaded=ref(false), loadError=ref(''), refreshed=ref(''), query=ref(''), userQuery=ref('');
 const overview = reactive({online_hosts:0,active_sessions:0,total_devices:0,total_users:0,db_mode:'sqlite',version:'',uptime_secs:0});
-const cfg = reactive({brand_name:'UULink 远程',public_url:'',allow_register:false,default_fps:60,default_quality:82});
+const cfg = reactive({brand_name:'UULink 远程',public_url:'',allow_register:false,default_fps:60,default_quality:82,max_fps:120,max_quality:96,max_bitrate_mbps:50});
 const updateStatus=reactive({enabled:false,running_version:'',latest:'',state:'idle',signed:false,message:'',notes:'',active_sessions:null as number|null});
 const updateLabels:Record<string,string>={idle:'待检查',checking:'正在检查',available:'有新版本',up_to_date:'已是最新',queued:'等待执行',applying:'正在升级',succeeded:'更新成功',failed:'更新失败',rolled_back:'已回滚',rollback_failed:'恢复未通过健康检查'};
 const updateBusy=ref(false),updateError=ref('');let updateTimer:number|undefined;
@@ -137,7 +140,7 @@ async function loadAll(){
   if(loading.value)return;loading.value=true;loadError.value='';
   try{
     const [ov,cf,dv,uv]=await Promise.all([apiRequest('/api/admin/overview'),apiRequest('/api/admin/config'),apiRequest('/api/admin/devices'),apiRequest('/api/admin/users')]);
-    Object.assign(overview,ov);cfg.brand_name=cf.brand_name;cfg.public_url=cf.public_url;cfg.allow_register=cf.allow_register;cfg.default_fps=cf.default_fps;cfg.default_quality=cf.default_quality;
+    Object.assign(overview,ov);cfg.brand_name=cf.brand_name;cfg.public_url=cf.public_url;cfg.allow_register=cf.allow_register;cfg.default_fps=cf.default_fps;cfg.default_quality=cf.default_quality;cfg.max_fps=cf.max_fps??120;cfg.max_quality=cf.max_quality??96;cfg.max_bitrate_mbps=cf.max_bitrate_mbps??50;
     allDevices.value=dv.devices||[];allUsers.value=uv.users||[];loaded.value=true;refreshed.value=new Date().toLocaleString();
   } catch(e:any){loadError.value=e.message||'加载管理数据失败';loaded.value=false;emit('toast',loadError.value)} finally{loading.value=false}
 }

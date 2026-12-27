@@ -1,3 +1,5 @@
+#[path = "../../shared/stream_policy.rs"]
+mod stream_policy;
 #[path = "../../shared/realtime_queue.rs"]
 mod realtime_queue;
 mod auth;

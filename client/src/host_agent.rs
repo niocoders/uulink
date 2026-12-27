@@ -1,5 +1,6 @@
 use crate::capture::{capture_jpeg, list_monitors};
 use crate::realtime_queue::{Delivery,QueueSender};
+use crate::stream_policy::StreamPolicy;
 use crate::files::{list_dir, read_file_b64, write_file_b64};
 use crate::input::{handle_key, handle_key_combo, handle_mouse_button, handle_mouse_move, handle_mouse_wheel};
 use crate::p2p::P2pManager;
@@ -10,7 +11,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
 use tauri::AppHandle;
@@ -87,6 +88,7 @@ pub async fn run_host_agent(
         let target_fps = Arc::new(AtomicU32::new(60));
         let target_quality = Arc::new(AtomicU8::new(82));
         let target_scale_pct = Arc::new(AtomicU8::new(100));
+        let stream_policy=Arc::new(Mutex::new(StreamPolicy::default()));
 
         // WebRTC UDP P2P 打洞管理器（打洞成功直传视频帧与键鼠，0 服务器带宽消耗）
         let p2p = P2pManager::new();
@@ -129,8 +131,11 @@ pub async fn run_host_agent(
         let stop_stream = stop_flag.clone();
         let tx_stream = out_tx.clone();
         let p2p_stream = p2p.clone();
+        let policy_stream=stream_policy.clone();
 
         let stream_task = tokio::spawn(async move {
+            let mut last_target=(0u32,0u8,0u8,0u32);
+            let mut adaptive_quality=82u8;let mut adaptive_scale=100u8;let mut recovery=0u32;
             while !stop_stream.load(Ordering::Relaxed) {
                 let total_viewers = vc_stream.load(Ordering::Relaxed);
                 if total_viewers == 0 {
@@ -138,9 +143,11 @@ pub async fn run_host_agent(
                     continue;
                 }
                 let mon = mon_stream.load(Ordering::Relaxed);
-                let fps = fps_stream.load(Ordering::Relaxed).clamp(10, 120);
-                let qual = qual_stream.load(Ordering::Relaxed);
-                let scale = (scale_stream.load(Ordering::Relaxed) as f32) / 100.0;
+                let policy=policy_stream.lock().map(|p|*p).unwrap_or_default().normalized();
+                let (fps,requested_quality,requested_scale)=policy.request(fps_stream.load(Ordering::Relaxed) as u64,qual_stream.load(Ordering::Relaxed) as u64,scale_stream.load(Ordering::Relaxed) as f64/100.0);
+                let target=(fps,requested_quality,requested_scale,policy.max_bitrate_mbps);
+                if target!=last_target{last_target=target;adaptive_quality=requested_quality;adaptive_scale=requested_scale;recovery=0;}
+                let qual=adaptive_quality;let scale=adaptive_scale as f32/100.0;
 
                 let frame_start = tokio::time::Instant::now();
                 let frame_res = tokio::task::spawn_blocking(move || capture_jpeg(mon, qual, scale))
@@ -148,17 +155,31 @@ pub async fn run_host_agent(
                     .ok()
                     .and_then(|r| r.ok());
 
-                if let Some(jpeg) = frame_res.filter(|frame|frame.len()<=16*1024*1024) {
-                    // 优先通过 P2P UDP DataChannel 直传；仅在仍有非 P2P 控制端时走服务端中继
-                    let p2p_sent = p2p_stream.broadcast_frame(&jpeg).await;
-                    if total_viewers > p2p_sent {
-                        if tx_stream.frame(jpeg).is_err() {
-                            break;
+                let mut interval_ms=policy.interval_ms(fps,0);
+                if let Some(jpeg)=frame_res {
+                    let bytes=jpeg.len() as u64;
+                    let target_bytes=policy.target_frame_bytes(fps);
+                    // Adapt quality/scale to the encoded payload budget. Raise settings slowly after recovery.
+                    if bytes>target_bytes.saturating_mul(5)/4 {
+                        recovery=0;
+                        if adaptive_quality>35{adaptive_quality=adaptive_quality.saturating_sub(5).max(35);}
+                        else{adaptive_scale=adaptive_scale.saturating_sub(8).max(30);}
+                    }else if bytes<target_bytes.saturating_mul(2)/3{
+                        recovery=recovery.saturating_add(1);
+                        if recovery>=fps.max(10){
+                            if adaptive_scale<requested_scale{adaptive_scale=adaptive_scale.saturating_add(5).min(requested_scale);}
+                            else{adaptive_quality=adaptive_quality.saturating_add(3).min(requested_quality);}
+                            recovery=0;
                         }
+                    }else{recovery=0;}
+                    // A huge frame should not freeze the remote screen for many seconds. Retry at lower settings.
+                    if bytes<=16*1024*1024 && (bytes<=policy.bytes_per_second().saturating_mul(2)||(adaptive_quality==35&&adaptive_scale==30)) {
+                        interval_ms=policy.interval_ms(fps,jpeg.len());
+                        let p2p_sent=p2p_stream.broadcast_frame(&jpeg).await;
+                        if total_viewers>p2p_sent && tx_stream.frame(jpeg).is_err(){break;}
                     }
                 }
-                let interval_ms = (1000 / fps).max(8) as u64;
-                let frame_interval = Duration::from_millis(interval_ms);
+                let frame_interval=Duration::from_millis(interval_ms);
                 tokio::time::sleep(frame_interval.saturating_sub(frame_start.elapsed())).await;
             }
         });
@@ -206,6 +227,8 @@ pub async fn run_host_agent(
                             .to_string()
                     };
 
+                    // Direct peer data channel is for realtime input only, not server policy or lifecycle.
+                    if !forced_vid.is_empty() && !matches!(mtype,"mouse_move"|"mouse_down"|"mouse_up"|"mouse_wheel"|"key_down"|"key_up"|"key_combo"){continue;}
                     match mtype {
                         "error" if forced_vid.is_empty() && viewer_id.is_empty() => {
                             stop_flag.store(true, Ordering::Relaxed);
@@ -253,20 +276,23 @@ pub async fn run_host_agent(
                                 privacy_state.store(false, Ordering::Relaxed);
                             }
                         }
-                            "stream_config" => {
-                                if let Some(m) = val.get("monitor").and_then(|v| v.as_u64()) {
-                                    target_monitor.store(m as usize, Ordering::Relaxed);
+                            "stream_policy" if forced_vid.is_empty() && viewer_id.is_empty() => {
+                                if let Some(raw)=val.get("policy"){
+                                    if let Ok(policy)=serde_json::from_value::<StreamPolicy>(raw.clone()){
+                                        let policy=policy.normalized();
+                                        if let Ok(mut p)=stream_policy.lock(){*p=policy;}
+                                        if viewer_count.load(Ordering::Relaxed)==0{
+                                            target_fps.store(policy.default_fps,Ordering::Relaxed);
+                                            target_quality.store(policy.default_quality,Ordering::Relaxed);
+                                        }
+                                    }
                                 }
-                                if let Some(f) = val.get("fps").and_then(|v| v.as_u64()) {
-                                    target_fps.store(f as u32, Ordering::Relaxed);
-                                }
-                                if let Some(q) = val.get("quality").and_then(|v| v.as_u64()) {
-                                    target_quality.store(q as u8, Ordering::Relaxed);
-                                }
-                                if let Some(s) = val.get("scale").and_then(|v| v.as_f64()) {
-                                    target_scale_pct
-                                        .store((s * 100.0).clamp(30.0, 100.0) as u8, Ordering::Relaxed);
-                                }
+                            }
+                            "stream_config" if forced_vid.is_empty() => {
+                                if let Some(m)=val.get("monitor").and_then(|v|v.as_u64()){target_monitor.store(m.min(64) as usize,Ordering::Relaxed);}
+                                let policy=stream_policy.lock().map(|p|*p).unwrap_or_default().normalized();
+                                let(fps,q,s)=policy.request(val.get("fps").and_then(|v|v.as_u64()).unwrap_or(policy.default_fps as u64),val.get("quality").and_then(|v|v.as_u64()).unwrap_or(policy.default_quality as u64),val.get("scale").and_then(|v|v.as_f64()).unwrap_or(1.0));
+                                target_fps.store(fps,Ordering::Relaxed);target_quality.store(q,Ordering::Relaxed);target_scale_pct.store(s,Ordering::Relaxed);
                             }
                             "mouse_move" => {
                                 let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);

@@ -53,3 +53,7 @@ jobs:
         run: |
           cargo build --locked
           python3 ../scripts/test_admin_accounts.py target/debug/uulink-server
+
+      - name: Exercise server-negotiated stream policy with isolated WebSockets
+        working-directory: server
+        run: python3 ../scripts/test_stream_policy.py target/debug/uulink-server

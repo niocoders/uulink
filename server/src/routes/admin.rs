@@ -46,9 +46,11 @@ pub async fn get_config(
         "sqlite_path": cfg.sqlite_path,
         "external_db_configured": !cfg.db_profile.is_empty(),
         "allow_register": cfg.allow_register,
-        "default_fps": cfg.default_fps,
-        "default_quality": cfg.default_quality,
-        "max_bitrate_mbps": cfg.max_bitrate_mbps,
+        "default_fps": cfg.stream_policy().default_fps,
+        "default_quality": cfg.stream_policy().default_quality,
+        "max_bitrate_mbps": cfg.stream_policy().max_bitrate_mbps,
+        "max_fps":cfg.stream_policy().max_fps,
+        "max_quality":cfg.stream_policy().max_quality,
         "ice_servers": cfg.ice_servers.iter().map(|s| json!({"urls":s.urls, "username":s.username, "credential_configured":!s.credential.is_empty()})).collect::<Vec<_>>()
     }))
 }
@@ -61,6 +63,8 @@ pub struct UpdateConfigReq {
     pub default_fps: Option<u32>,
     pub default_quality: Option<u8>,
     pub max_bitrate_mbps: Option<u32>,
+    pub max_fps: Option<u32>,
+    pub max_quality: Option<u8>,
     pub ice_servers: Option<Vec<IceServerConfig>>,
 }
 
@@ -81,14 +85,17 @@ pub async fn update_config(
         cfg.allow_register = v;
     }
     if let Some(v) = req.default_fps {
-        cfg.default_fps = v.clamp(15, 120);
+        cfg.default_fps = v.clamp(10, 120);
     }
     if let Some(v) = req.default_quality {
-        cfg.default_quality = v.clamp(30, 100);
+        cfg.default_quality = v.clamp(35, 96);
     }
     if let Some(v) = req.max_bitrate_mbps {
         cfg.max_bitrate_mbps = v.clamp(1, 500);
     }
+    if let Some(v)=req.max_fps{cfg.max_fps=v;}
+    if let Some(v)=req.max_quality{cfg.max_quality=v;}
+    let policy=cfg.stream_policy();cfg.default_fps=policy.default_fps;cfg.default_quality=policy.default_quality;cfg.max_fps=policy.max_fps;cfg.max_quality=policy.max_quality;cfg.max_bitrate_mbps=policy.max_bitrate_mbps;
     if let Some(v) = req.ice_servers {
         cfg.ice_servers = v;
     }
@@ -96,7 +103,10 @@ pub async fn update_config(
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
     *guard = cfg;
-    Ok(Json(json!({ "ok": true })))
+    // Keep configuration write lock across non-blocking policy publication so no older policy can follow it.
+    let packet=axum::extract::ws::Message::Text(json!({"type":"stream_policy","policy":policy}).to_string());
+    for host in state.hosts.iter(){let _=host.tx.send(packet.clone());for viewer in host.viewers.iter(){let _=viewer.value().send(packet.clone());}}
+    Ok(Json(json!({ "ok": true,"stream_policy":policy })))
 }
 
 pub async fn list_users(

@@ -36,7 +36,7 @@
           <i>|</i>
           <span class="mono">{{ rttMs }}ms</span>
           <i>|</i>
-          <span class="mono">{{ fps }} FPS</span>
+          <span class="mono" :title="'策略上限 '+streamPolicy.max_fps+' FPS / '+streamPolicy.max_bitrate_mbps+' Mbps 单源视频'">{{ fps }} FPS</span>
           <i>|</i>
           <span class="mono">{{ canvasW }}×{{ canvasH }}</span>
         </div>
@@ -61,6 +61,7 @@
           class="hud-sel"
           @change="applyPreset"
         >
+          <option value="server_default">服务端默认</option>
           <option value="office444">办公高画质</option>
           <option value="uhd4k">原始分辨率高画质</option>
           <option value="esports144">最高 120 FPS（目标）</option>
@@ -311,7 +312,13 @@ const privacyOn = ref(false);
 
 const monitors = ref<MonitorItem[]>([]);
 const currentMonitor = ref(0);
-const qualityPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
+const qualityPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'server_default');
+const streamPolicy = ref({default_fps:60,default_quality:82,max_fps:120,max_quality:96,max_bitrate_mbps:50});
+function applyStreamPolicy(raw:any){
+  if(!raw||!Number.isFinite(raw.max_fps)||!Number.isFinite(raw.max_quality)||!Number.isFinite(raw.max_bitrate_mbps))return;
+  const mf=Math.min(120,Math.max(10,Number(raw.max_fps))),mq=Math.min(96,Math.max(35,Number(raw.max_quality)));
+  streamPolicy.value={default_fps:Math.min(mf,Math.max(10,Number(raw.default_fps)||60)),default_quality:Math.min(mq,Math.max(35,Number(raw.default_quality)||82)),max_fps:mf,max_quality:mq,max_bitrate_mbps:Math.min(500,Math.max(1,Number(raw.max_bitrate_mbps)))};
+}
 const rttMs = ref(0);
 const fps = ref(0);
 const canvasW = ref(1920);
@@ -360,7 +367,7 @@ function sendJson(obj: Record<string, unknown>) {
   const t = String(obj.type || '');
   // 键鼠与高频控制优先走 P2P UDP DataChannel，其它信令/心跳走 WebSocket
   const isRealtimeInput =
-    t.startsWith('mouse_') || t.startsWith('key_') || t === 'stream_config';
+    t.startsWith('mouse_') || t.startsWith('key_');
   if (isRealtimeInput && ctrlDc && ctrlDc.readyState === 'open') {
     try {
       ctrlDc.send(JSON.stringify(obj));
@@ -587,17 +594,18 @@ function applyPreset() {
 
 function pushQualityConfig() {
   const map: Record<string, { fps: number; quality: number; scale: number }> = {
+    server_default: { fps: streamPolicy.value.default_fps, quality: streamPolicy.value.default_quality, scale: 1.0 },
     office444: { fps: 60, quality: 88, scale: 1.0 },
     uhd4k: { fps: 60, quality: 95, scale: 1.0 },
     esports144: { fps: 120, quality: 78, scale: 1.0 },
     eco: { fps: 30, quality: 55, scale: 0.75 },
   };
-  const cfg = map[qualityPreset.value] || map.office444;
+  const cfg = map[qualityPreset.value] || map.server_default;
   sendJson({
     type: 'stream_config',
     monitor: currentMonitor.value,
-    fps: cfg.fps,
-    quality: cfg.quality,
+    fps: Math.min(cfg.fps,streamPolicy.value.max_fps),
+    quality: Math.min(cfg.quality,streamPolicy.value.max_quality),
     scale: cfg.scale,
   });
 }
@@ -748,7 +756,10 @@ onMounted(() => {
       const msg = JSON.parse(String(ev.data));
       if (msg.type === 'pong') {
         rttMs.value = Math.max(1, Date.now() - Number(msg.ts || Date.now()));
+      } else if (msg.type === 'stream_policy') {
+        applyStreamPolicy(msg.policy);pushQualityConfig();
       } else if (msg.type === 'session_ready') {
+        applyStreamPolicy(msg.stream_policy);
         monitors.value = msg.monitors || [];
         statusText.value = '握手成功，正在加载远程桌面画面...';
         pushQualityConfig();

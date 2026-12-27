@@ -1,0 +1,91 @@
+"""Isolated synthetic HTTP/WebSocket policy integration; no actual remote computer."""
+import base64, json, os, pathlib, socket, struct, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+
+binary=pathlib.Path(sys.argv[1]).resolve()
+
+class Ws:
+    def __init__(self,port,path):
+        self.s=socket.create_connection(("127.0.0.1",port),timeout=5)
+        self.s.settimeout(5)
+        key=base64.b64encode(os.urandom(16)).decode()
+        self.s.sendall((f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        head=b""
+        while not head.endswith(b"\r\n\r\n"):
+            head+=self.read(1)
+            assert len(head)<16384
+        assert b" 101 " in head.split(b"\r\n",1)[0]
+    def read(self,n):
+        out=b""
+        while len(out)<n:
+            b=self.s.recv(n-len(out))
+            if not b:raise RuntimeError("unexpected WebSocket close")
+            out+=b
+        return out
+    def frame(self,opcode,data):
+        p=bytes([0x80|opcode]);n=len(data)
+        if n<126:p+=bytes([0x80|n])
+        elif n<65536:p+=bytes([0x80|126])+struct.pack("!H",n)
+        else:p+=bytes([0x80|127])+struct.pack("!Q",n)
+        key=os.urandom(4);self.s.sendall(p+key+bytes(v^key[i%4] for i,v in enumerate(data)))
+    def send(self,o):self.frame(1,json.dumps(o).encode())
+    def recv(self):
+        while True:
+            b,c=self.read(2);op=b&15;n=c&127
+            if n==126:n=struct.unpack("!H",self.read(2))[0]
+            if n==127:n=struct.unpack("!Q",self.read(8))[0]
+            assert not(c&128) and n<1024*1024
+            payload=self.read(n)
+            if op==9:self.frame(10,payload);continue
+            if op!=1:raise AssertionError(f"unexpected opcode {op}")
+            return json.loads(payload)
+    def close(self):
+        try:self.frame(8,struct.pack("!H",1000))
+        except OSError:pass
+        self.s.close()
+
+with tempfile.TemporaryDirectory() as tmp:
+    root=pathlib.Path(tmp)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1",0));port=listener.getsockname()[1]
+    env=dict(os.environ,UULINK_CONFIG=str(root/"data"/"config.toml"),UULINK_BIND=f"127.0.0.1:{port}")
+    def request(path,body=None,token=None,method=None):
+        req=urllib.request.Request(f"http://127.0.0.1:{port}"+path,
+          data=None if body is None else json.dumps(body).encode(),method=method,
+          headers={"Content-Type":"application/json",**({"Authorization":"Bearer "+token} if token else {})})
+        with urllib.request.urlopen(req,timeout=5) as res:return json.load(res)
+    proc=subprocess.Popen([binary],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    host=viewer=None
+    try:
+        for _ in range(100):
+            try:request("/api/health");break
+            except OSError:
+                if proc.poll() is not None:raise RuntimeError("server failed to start")
+                time.sleep(.1)
+        else:raise RuntimeError("server failed to start")
+        request("/api/setup/complete",{"admin_username":"ci-admin","admin_password":"Temporary-Admin-Only123"})
+        admin=request("/api/auth/login",{"username":"ci-admin","password":"Temporary-Admin-Only123"})["token"]
+        request("/api/admin/users",{"username":"ci-user","password":"Temporary-User-Only123"},admin)
+        token=request("/api/auth/login",{"username":"ci-user","password":"Temporary-User-Only123"})["token"]
+        policy={"default_fps":90,"default_quality":92,"max_fps":30,"max_quality":70,"max_bitrate_mbps":2}
+        result=request("/api/admin/config",policy,admin,"PUT")["stream_policy"]
+        assert result=={"default_fps":30,"default_quality":70,"max_fps":30,"max_quality":70,"max_bitrate_mbps":2}
+        query=urllib.parse.urlencode({"token":token})
+        host=Ws(port,"/ws/host/ci-device?"+query)
+        p=host.recv();assert p["type"]=="stream_policy" and p["policy"]==result
+        viewer=Ws(port,"/ws/control/ci-device?"+query)
+        ready=viewer.recv();assert ready["type"]=="session_ready" and ready["stream_policy"]==result
+        assert host.recv()["type"]=="viewer_joined"
+        # A controller must not masquerade as the server, nor bypass the configured cap.
+        viewer.send({"type":"stream_policy","policy":{"max_fps":120}})
+        viewer.send({"type":"viewer_left","viewer_count":0})
+        viewer.send({"type":"stream_config","fps":18446744073709551615,"quality":999,"scale":500})
+        cfg=host.recv();assert cfg["type"]=="stream_config" and (cfg["fps"],cfg["quality"],cfg["scale"])==(30,70,1.0),cfg
+        update=request("/api/admin/config",{"max_fps":20,"max_quality":55,"max_bitrate_mbps":1},admin,"PUT")["stream_policy"]
+        assert update["max_fps"]==20 and update["max_quality"]==55 and update["max_bitrate_mbps"]==1
+        assert host.recv()["policy"]==update
+        assert viewer.recv()["policy"]==update
+    finally:
+        if viewer:viewer.close()
+        if host:host.close()
+        proc.terminate();proc.wait(timeout=10)
+print("stream policy propagation, normalization, live update and spoof rejection passed")
