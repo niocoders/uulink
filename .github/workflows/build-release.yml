@@ -182,11 +182,40 @@ jobs:
           path: release-files
           merge-multiple: true
 
-      - name: Verify release files
+      - name: Verify release files & generate silent-updater latest.json
+        env:
+          REL_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           if [ ! -d release-files ] || [ -z "$(ls -A release-files)" ]; then
             echo "[ERROR] 无可发布产物" >&2
             exit 1
+          fi
+          SETUP_EXE="$(find release-files -maxdepth 1 -type f -name '*-setup.exe' | head -n 1 || true)"
+          if [ -n "$SETUP_EXE" ]; then
+            FILENAME="$(basename "$SETUP_EXE")"
+            VERSION="${REL_TAG#v}"
+            SHA256="$(sha256sum "$SETUP_EXE" | awk '{print $1}')"
+            SIZE="$(stat -c%s "$SETUP_EXE")"
+            PUB_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            RAW_URL="https://github.com/niocoders/uulink/releases/download/${REL_TAG}/${FILENAME}"
+            cat > release-files/latest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "tag": "${REL_TAG}",
+            "published_at": "${PUB_AT}",
+            "windows_x64": {
+              "filename": "${FILENAME}",
+              "size": ${SIZE},
+              "sha256": "${SHA256}",
+              "url": "${RAW_URL}",
+              "mirror_urls": [
+                "https://gh-proxy.com/${RAW_URL}",
+                "https://ghfast.top/${RAW_URL}"
+              ]
+            }
+          }
+          EOF
+            cat release-files/latest.json
           fi
           ls -lh release-files/
 

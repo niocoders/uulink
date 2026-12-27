@@ -19,6 +19,14 @@ export interface HostInfo {
   privacy_active: boolean;
 }
 
+export interface UpdateStatus {
+  current_version: string;
+  latest_version: string | null;
+  state: string;
+  message: string;
+  auto_update: boolean;
+}
+
 export function isTauriEnv(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
@@ -76,6 +84,16 @@ export const desktopBridge = {
   async launchMstsc(address: string): Promise<string> {
     if (!isTauriEnv()) return '请点击下载 .rdp 文件后双击打开';
     return tauriInvoke<string>('launch_mstsc', { address });
+  },
+
+  async getUpdateStatus(): Promise<UpdateStatus | null> {
+    if (!isTauriEnv()) return null;
+    return tauriInvoke<UpdateStatus>('get_update_status');
+  },
+
+  async checkUpdateNow(): Promise<UpdateStatus | null> {
+    if (!isTauriEnv()) return null;
+    return tauriInvoke<UpdateStatus>('check_update_now');
   },
 
   async startDragging(): Promise<void> {

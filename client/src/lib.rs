@@ -4,6 +4,7 @@ mod host_agent;
 mod input;
 mod privacy;
 mod rdp;
+mod updater;
 
 use capture::{list_monitors, LocalMonitor};
 use host_agent::{run_host_agent, HostAgentConfig};
@@ -14,9 +15,10 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
+use updater::{check_and_apply_silent_update, spawn_background_updater, UpdateStatusDto, UpdaterState};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -46,6 +48,8 @@ struct ClientState {
     agent_running: Arc<AtomicBool>,
     agent_stop: Mutex<Option<Arc<AtomicBool>>>,
     privacy_active: Arc<AtomicBool>,
+    active_viewers: Arc<AtomicUsize>,
+    updater: Arc<UpdaterState>,
 }
 
 fn identity_file() -> PathBuf {
@@ -158,6 +162,8 @@ async fn start_host_agent(
 
     let running_flag = state.agent_running.clone();
     let privacy_flag = state.privacy_active.clone();
+    let viewers_flag = state.active_viewers.clone();
+    state.updater.set_server_url(&server_url);
     let host = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "MyPC".to_string());
@@ -172,7 +178,7 @@ async fn start_host_agent(
     };
 
     tauri::async_runtime::spawn(async move {
-        run_host_agent(app, cfg, stop_flag, privacy_flag).await;
+        run_host_agent(app, cfg, stop_flag, privacy_flag, viewers_flag).await;
         running_flag.store(false, Ordering::Relaxed);
     });
 
@@ -225,6 +231,24 @@ fn launch_mstsc(address: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn get_update_status(state: State<'_, ClientState>) -> UpdateStatusDto {
+    state.updater.get_status()
+}
+
+#[tauri::command]
+async fn check_update_now(
+    app: AppHandle,
+    state: State<'_, ClientState>,
+) -> Result<UpdateStatusDto, String> {
+    Ok(check_and_apply_silent_update(
+        app,
+        state.updater.clone(),
+        state.active_viewers.clone(),
+    )
+    .await)
+}
+
+#[tauri::command]
 fn window_start_dragging(app: AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.start_dragging();
@@ -260,16 +284,23 @@ fn window_close(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let identity = load_or_create_identity();
+    let active_viewers = Arc::new(AtomicUsize::new(0));
+    let updater = Arc::new(UpdaterState::new());
+    let bg_viewers = active_viewers.clone();
+    let bg_updater = updater.clone();
     let state = ClientState {
         identity: Mutex::new(identity),
         agent_running: Arc::new(AtomicBool::new(false)),
         agent_stop: Mutex::new(None),
         privacy_active: Arc::new(AtomicBool::new(false)),
+        active_viewers,
+        updater,
     };
 
     tauri::Builder::default()
         .manage(state)
-        .setup(|app| {
+        .setup(move |app| {
+            spawn_background_updater(app.handle().clone(), bg_updater, bg_viewers);
             let show_item = MenuItem::with_id(app, "show", "显示主界面", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "完全退出 UULink", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -305,6 +336,8 @@ pub fn run() {
             check_rdp_status,
             enable_windows_rdp,
             launch_mstsc,
+            get_update_status,
+            check_update_now,
             window_start_dragging,
             window_minimize,
             window_toggle_maximize,

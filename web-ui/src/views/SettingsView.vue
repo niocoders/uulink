@@ -273,11 +273,28 @@
         <div class="about-box">
           <div class="ab-row">
             <span>客户端架构</span>
-            <b>{{ isDesktop ? 'Rust + Tauri v2 Native (~1.9MB)' : 'Web 浏览器在线控制台' }}</b>
+            <b>{{ isDesktop ? 'Rust + Tauri v2 Native (~2MB)' : 'Web 浏览器在线控制台' }}</b>
+          </div>
+          <div
+            v-if="isDesktop && updateStatus"
+            class="ab-row"
+          >
+            <span>客户端版本 / 无感自动更新</span>
+            <div style="display: flex; align-items: center; gap: 10px">
+              <span class="mono">v{{ updateStatus.current_version }}</span>
+              <span class="badge badge-online">{{ updateStatus.message }}</span>
+              <button
+                class="btn btn-sm"
+                :disabled="checkingUpdate"
+                @click="triggerUpdateCheck"
+              >
+                {{ checkingUpdate ? '检测中...' : '立即检查更新' }}
+              </button>
+            </div>
           </div>
           <div class="ab-row">
             <span>服务端版本</span>
-            <b class="mono">v{{ serverVersion || '0.2.0' }}</b>
+            <b class="mono">v{{ serverVersion || '0.3.0' }}</b>
           </div>
           <div class="ab-row">
             <span>当前连接节点</span>
@@ -306,7 +323,7 @@ import {
   probeServer,
   setServerBaseUrl,
 } from '../api';
-import { desktopBridge, type HostInfo } from '../tauri-bridge';
+import { desktopBridge, type HostInfo, type UpdateStatus } from '../tauri-bridge';
 
 const props = defineProps<{
   brandName: string;
@@ -330,6 +347,8 @@ const probing = ref(false);
 const probeResult = ref<{ ok: boolean; latencyMs?: number; message: string } | null>(null);
 
 const hostInfo = ref<HostInfo | null>(null);
+const updateStatus = ref<UpdateStatus | null>(null);
+const checkingUpdate = ref(false);
 const newAccessPwd = ref('');
 const defaultPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
 
@@ -361,6 +380,20 @@ async function refreshHost() {
   hostInfo.value = await desktopBridge.getHostInfo().catch(() => null);
   if (hostInfo.value) {
     newAccessPwd.value = hostInfo.value.access_password;
+  }
+  updateStatus.value = await desktopBridge.getUpdateStatus().catch(() => null);
+}
+
+async function triggerUpdateCheck() {
+  if (!isDesktop) return;
+  checkingUpdate.value = true;
+  try {
+    updateStatus.value = await desktopBridge.checkUpdateNow();
+    if (updateStatus.value?.message) {
+      emit('toast', updateStatus.value.message);
+    }
+  } finally {
+    checkingUpdate.value = false;
   }
 }
 

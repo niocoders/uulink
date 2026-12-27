@@ -40,6 +40,7 @@ pub async fn run_host_agent(
     cfg: HostAgentConfig,
     stop_flag: Arc<AtomicBool>,
     privacy_state: Arc<AtomicBool>,
+    active_viewers: Arc<AtomicUsize>,
 ) {
     let ws_base = http_to_ws(&cfg.server_url);
 
@@ -68,7 +69,8 @@ pub async fn run_host_agent(
             json!({ "type": "monitors", "monitors": monitors }).to_string(),
         ));
 
-        let viewer_count = Arc::new(AtomicUsize::new(0));
+        let viewer_count = active_viewers.clone();
+        viewer_count.store(0, Ordering::Relaxed);
         let target_monitor = Arc::new(AtomicUsize::new(0));
         let target_fps = Arc::new(AtomicU32::new(60));
         let target_quality = Arc::new(AtomicU8::new(82));
@@ -369,6 +371,7 @@ pub async fn run_host_agent(
         send_task.abort();
         stream_task.abort();
         hb_task.abort();
+        active_viewers.store(0, Ordering::Relaxed);
 
         if !stop_flag.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_secs(3)).await;

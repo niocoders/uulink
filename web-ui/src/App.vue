@@ -430,7 +430,7 @@ import SetupWizard from './views/SetupWizard.vue';
 
 const isDesktop = desktopBridge.isDesktop();
 const brandName = ref('UULink 远程');
-const serverVersion = ref('0.2.0');
+const serverVersion = ref('0.3.0');
 const allowRegister = ref(true);
 const serverConnected = ref(false);
 const needSetupWizard = ref(false);
