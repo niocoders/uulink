@@ -142,7 +142,7 @@ impl Database {
     pub async fn find_user_by_username(&self,username:&str)->Result<Option<UserAuthRecord>,String>{
         let q=self.sql("SELECT id,username,password_hash,role FROM users WHERE username=?");
         let row=sqlx::query(&q).bind(username).fetch_optional(&self.pool).await.map_err(failure("查询账户失败"))?;
-        row.map(|r|Ok(UserAuthRecord{id:r.try_get("id")?,username:r.try_get("username")?,password_hash:r.try_get("password_hash")?,role:r.try_get("role")?})).transpose().map_err(failure("账户数据格式不兼容"))
+        row.map(|r|Ok(UserAuthRecord{id:r.try_get("id")?,username:text_col(&r,"username")?,password_hash:text_col(&r,"password_hash")?,role:text_col(&r,"role")?})).transpose().map_err(failure("账户数据格式不兼容"))
     }
     pub async fn update_user_password_hash(&self,id:i64,old:&str,new:&str)->Result<(),String>{
         let q=self.sql("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?");
@@ -221,12 +221,23 @@ impl Database {
     }
 }
 const DEVICE_COLUMNS:&str="SELECT device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen FROM devices";
-fn user_row(r:AnyRow)->Result<UserRecord,sqlx::Error>{Ok(UserRecord{id:r.try_get("id")?,username:r.try_get("username")?,role:r.try_get("role")?,created_at:r.try_get("created_at")?})}
-fn device_row(r:AnyRow)->Result<DeviceRecord,sqlx::Error>{Ok(DeviceRecord{device_id:r.try_get("device_id")?,owner_id:r.try_get("owner_id")?,name:r.try_get("name")?,remark:r.try_get("remark")?,os:r.try_get("os")?,access_password:r.try_get("access_password")?,monitors_json:r.try_get("monitors_json")?,last_ip:r.try_get("last_ip")?,last_seen:r.try_get("last_seen")?})}
+// SQLx Any may expose MySQL TEXT/LONGTEXT as bytes. Decode only valid UTF-8;
+// never use lossy conversion for password hashes or migrated data.
+fn text_col(row:&AnyRow,col:&str)->Result<String,sqlx::Error>{
+    match row.try_get::<String,_>(col){
+        Ok(value)=>Ok(value),
+        Err(original)=>match row.try_get::<Vec<u8>,_>(col){
+            Ok(bytes)=>String::from_utf8(bytes).map_err(|e|sqlx::Error::Decode(Box::new(e))),
+            Err(_)=>Err(original)
+        }
+    }
+}
+fn user_row(r:AnyRow)->Result<UserRecord,sqlx::Error>{Ok(UserRecord{id:r.try_get("id")?,username:text_col(&r,"username")?,role:text_col(&r,"role")?,created_at:text_col(&r,"created_at")?})}
+fn device_row(r:AnyRow)->Result<DeviceRecord,sqlx::Error>{Ok(DeviceRecord{device_id:text_col(&r,"device_id")?,owner_id:r.try_get("owner_id")?,name:text_col(&r,"name")?,remark:text_col(&r,"remark")?,os:text_col(&r,"os")?,access_password:text_col(&r,"access_password")?,monitors_json:text_col(&r,"monitors_json")?,last_ip:text_col(&r,"last_ip")?,last_seen:text_col(&r,"last_seen")?})}
 async fn snapshot_tx(tx:&mut Transaction<'_,Any>)->Result<Snapshot,String>{
     let mut users=Vec::new();
     let rows=sqlx::query("SELECT id,username,password_hash,role,created_at FROM users ORDER BY id").fetch_all(&mut **tx).await.map_err(failure("用户快照读取失败"))?;
-    for row in rows{let hash=row.try_get("password_hash").map_err(failure("账户哈希数据格式错误"))?;users.push((user_row(row).map_err(failure("账户快照格式错误"))?,hash))}
+    for row in rows{let hash=text_col(&row,"password_hash").map_err(failure("账户哈希数据格式错误"))?;users.push((user_row(row).map_err(failure("账户快照格式错误"))?,hash))}
     let mut devices=sqlx::query(&format!("{DEVICE_COLUMNS} ORDER BY device_id")).fetch_all(&mut **tx).await.map_err(failure("设备快照读取失败"))?.into_iter().map(device_row).collect::<Result<Vec<_>,_>>().map_err(failure("设备快照格式错误"))?;
     // Compare one deterministic Rust ordering even when database collations differ.
     devices.sort_by(|a,b|a.device_id.cmp(&b.device_id));users.sort_by_key(|(u,_)|u.id);
@@ -264,7 +275,9 @@ mod tests{
             let source=Database::open(":memory:").await.unwrap();populate(&source).await;
             sqlx::query("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES ('legacy',NULL,'legacy','','Windows','unused','[]','','2026-01-01')").execute(&source.pool).await.unwrap();
             assert!(source.migration_plan(&target).await.is_ok(),"dedicated empty test DB required");
-            assert!(source.migrate_to(&target).await.unwrap().verified);
+            assert!(source.migrate_to(&target).await.unwrap_or_else(|e|panic!("{} migration failed: {e}",kind.as_str())).verified);
+            assert_eq!(target.find_user_by_username("owner").await.unwrap().unwrap().password_hash,"test-hash");
+            assert_eq!(target.get_device("test-device").await.unwrap().unwrap().name,"中文设备");
             let returned=Database::open(":memory:").await.unwrap();assert!(target.migrate_to(&returned).await.unwrap().verified);
             assert!(target.create_user("new","test","user").await.unwrap().id>2);
         }
