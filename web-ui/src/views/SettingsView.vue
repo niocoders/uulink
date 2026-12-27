@@ -269,8 +269,9 @@
                 :disabled="checkingUpdate"
                 @click="triggerUpdateCheck"
               >
-                {{ checkingUpdate ? '检测中...' : '立即检查更新' }}
+                {{ checkingUpdate ? '处理中...' : '立即检查更新' }}
               </button>
+              <button v-if="updateStatus.can_download" class="btn btn-sm" :disabled="checkingUpdate" @click="downloadSignedUpdate">下载已签名安装包</button>
             </div>
           </div>
           <div class="ab-row">
@@ -376,6 +377,19 @@ async function triggerUpdateCheck() {
   } finally {
     checkingUpdate.value = false;
   }
+}
+
+async function downloadSignedUpdate() {
+  const version = updateStatus.value?.latest_version;
+  if (!version || !updateStatus.value?.can_download || !window.confirm(`下载已签名的 v${version} 官方安装包？下载后不会自动执行，请结束远程会话后手动安装。`)) return;
+  checkingUpdate.value = true;
+  try {
+    updateStatus.value = await desktopBridge.downloadVerifiedUpdate(version);
+    emit('toast', updateStatus.value.message);
+  } catch (e) {
+    emit('toast', String(e));
+    updateStatus.value = await desktopBridge.getUpdateStatus().catch(() => null);
+  } finally { checkingUpdate.value = false; }
 }
 
 async function testConnection() {

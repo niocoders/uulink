@@ -114,6 +114,7 @@ jobs:
     runs-on: windows-latest
     env:
       VITE_SERVER_URL: ${{ inputs.server_url || vars.VITE_SERVER_URL || '' }}
+      UULINK_UPDATE_PUBLIC_KEY_DER_BASE64: ${{ vars.UULINK_UPDATE_PUBLIC_KEY_DER_BASE64 || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -149,6 +150,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VITE_SERVER_URL: ${{ inputs.server_url || vars.VITE_SERVER_URL || '' }}
+      UULINK_UPDATE_PUBLIC_KEY_DER_BASE64: ${{ vars.UULINK_UPDATE_PUBLIC_KEY_DER_BASE64 || '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -209,6 +211,7 @@ jobs:
         env:
           REL_TAG: ${{ inputs.release_tag || github.ref_name }}
           UPDATE_SIGNING_KEY: ${{ secrets.UULINK_UPDATE_SIGNING_KEY }}
+          UPDATE_PUBLIC_KEY: ${{ vars.UULINK_UPDATE_PUBLIC_KEY_DER_BASE64 || '' }}
         run: |
           python3 - <<'PY'
           import pathlib, hashlib, datetime, json, os, re
@@ -229,6 +232,8 @@ jobs:
           result['server_linux_x64']=entry(server)
           installers=sorted(root.glob('*-setup.exe'))
           if installers:result['windows_x64']=entry(installers[0])
+          debs=sorted(root.glob('*.deb'))
+          if debs:result['linux_x64']=entry(debs[0])
           (root/'latest.json').write_text(json.dumps(result,separators=(',',':')),encoding='utf-8')
           PY
           if [[ -n "$UPDATE_SIGNING_KEY" ]]; then
@@ -236,6 +241,9 @@ jobs:
             KEY_FILE="$(mktemp)"
             trap 'rm -f "$KEY_FILE"' EXIT
             printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY_FILE"
+            if [[ -z "$UPDATE_PUBLIC_KEY" ]]; then echo "::error::Signing requires the matching pinned client public key"; exit 1; fi
+            PUBLIC_DER="$(openssl rsa -in "$KEY_FILE" -RSAPublicKey_out -outform DER 2>/dev/null | base64 -w0)"
+            if [[ "$PUBLIC_DER" != "$UPDATE_PUBLIC_KEY" ]]; then echo "::error::Signing key does not match pinned client public key"; exit 1; fi
             openssl dgst -sha256 -sign "$KEY_FILE" -out release-files/latest.json.sig release-files/latest.json
             echo "Signed update manifest generated"
           else

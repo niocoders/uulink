@@ -19,7 +19,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
-use updater::{check_and_apply_silent_update, spawn_background_updater, UpdateStatusDto, UpdaterState};
+use updater::{download_update, check_and_apply_silent_update, spawn_background_updater, UpdateStatusDto, UpdaterState};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -275,6 +275,10 @@ async fn check_update_now(
 }
 
 #[tauri::command]
+async fn download_verified_update(state: State<'_, ClientState>, version: String) -> Result<UpdateStatusDto, String> {
+    download_update(state.updater.clone(), version).await
+}
+#[tauri::command]
 fn window_start_dragging(app: AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.start_dragging();
@@ -400,6 +404,7 @@ pub fn run() {
             launch_mstsc,
             get_update_status,
             check_update_now,
+            download_verified_update,
             window_start_dragging,
             window_minimize,
             window_toggle_maximize,

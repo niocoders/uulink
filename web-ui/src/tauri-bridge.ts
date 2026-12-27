@@ -25,6 +25,9 @@ export interface UpdateStatus {
   state: string;
   message: string;
   auto_update: boolean;
+  verified: boolean;
+  can_download: boolean;
+  downloaded_path: string | null;
 }
 
 export function isTauriEnv(): boolean {
@@ -91,6 +94,9 @@ export const desktopBridge = {
     return tauriInvoke<UpdateStatus>('get_update_status');
   },
 
+  async downloadVerifiedUpdate(version: string): Promise<UpdateStatus> {
+    return tauriInvoke<UpdateStatus>('download_verified_update', { version });
+  },
   async checkUpdateNow(): Promise<UpdateStatus | null> {
     if (!isTauriEnv()) return null;
     return tauriInvoke<UpdateStatus>('check_update_now');
