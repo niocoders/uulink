@@ -32,4 +32,7 @@
 - 在真实授权测试设备上覆盖连接断开、权限、文件边界、分辨率调整以及更新；未实测功能明确标记。
 
 ### 构建锁定
-本候选锁定 Rust 1.101.0、Cargo.lock 以及 npm package-lock.json；变更工具链或依赖必须单独验证所有平台。执行 `cargo test --locked --manifest-path server/Cargo.toml`、`npm ci && npm run build`；完整 Tauri 包必须在相应 CI 平台构建。
+本候选锁定服务端 Rust 1.101.0、客户端 Rust 1.99.0（xcap 旧 Linux 依赖不兼容 Rust 1.100+ 的 never-type inference 变化）、Cargo.lock 以及 npm package-lock.json；变更工具链或依赖必须单独验证所有平台。执行 `cargo test --locked --manifest-path server/Cargo.toml`、`npm ci && npm run build`；完整 Tauri 包必须在相应 CI 平台构建。
+
+## 服务端后台升级
+详见 [服务端签名升级](server-upgrade.md)。后台只提交固定格式请求；专用 root-owned systemd 升级器执行签名清单、备份、原子替换、健康检查、失败回滚。没有签名、可信公钥、专用执行器时必须明确拒绝自动升级。

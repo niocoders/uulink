@@ -184,7 +184,7 @@ pub async fn run_host_agent(
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                     let mtype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let viewer_id = if !forced_vid.is_empty() {
-                        forced_vid
+                        forced_vid.clone()
                     } else {
                         val.get("viewer_id")
                             .and_then(|v| v.as_str())

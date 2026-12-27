@@ -44,6 +44,7 @@ pub struct AppState {
     pub hosts: Arc<DashMap<String, OnlineHost>>,
     pub rdp_streams: Arc<DashMap<String, RdpBridgePair>>,
     pub started_at: DateTime<Utc>,
+    pub update_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl AppState {
@@ -55,6 +56,7 @@ impl AppState {
             hosts: Arc::new(DashMap::new()),
             rdp_streams: Arc::new(DashMap::new()),
             started_at: Utc::now(),
+            update_gate: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 

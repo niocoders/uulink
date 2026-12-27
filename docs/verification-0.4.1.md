@@ -18,3 +18,9 @@
 `cd web-ui && npm ci && npm run build`
 `cd server && cargo test --locked`
 将完整 Windows/Linux CI 产物及真机验收作为发布门槛。
+
+## 服务端升级增量
+- Rust 服务端 5 项单元测试通过（版本号、鉴权、数据库）。前端生产构建通过。
+- 升级器 5 项 Python 测试通过（真实临时 RSA 签名验证，版本/摘要错误拒绝，拒绝符号链接请求，备份成功与模拟健康检查失败回滚数据）。测试仅临时目录与模拟服务管理调用。
+- 16 项本地 API/WebSocket 检查通过（未配置执行器拒绝、非管理员拒绝、重复请求、未签名、非法版本、活跃会话拒绝、授权请求入队、升级时阻止新会话）。未执行真实 systemd 或生产升级。
+- CI 已确认前一提交 Windows/Linux 服务端成功；Windows 客户端移动值错误和 Linux xcap 高版本 Rust 兼容性在本提交修正，等待新 CI。

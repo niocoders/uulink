@@ -38,6 +38,8 @@ pub async fn create_rdp_tunnel(
     Path(device_id): Path<String>,
     Json(req): Json<CreateTunnelReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _gate=state.update_gate.lock().await;
+    if super::update::pending(){return Err((StatusCode::CONFLICT,Json(json!({"error":"服务端正准备升级"}))))}
     let Some(host_ref) = state.hosts.get(&device_id) else {
         return Err((
             StatusCode::NOT_FOUND,

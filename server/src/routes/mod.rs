@@ -4,6 +4,7 @@ pub mod devices;
 pub mod rdp;
 pub mod relay;
 pub mod setup;
+pub mod update;
 
 use crate::state::AppState;
 use axum::{
@@ -38,6 +39,9 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/admin/config", get(admin::get_config))
         .route("/api/admin/config", put(admin::update_config))
         .route("/api/admin/users", get(admin::list_users))
+        .route("/api/admin/update/status", get(update::status))
+        .route("/api/admin/update/check", post(update::check))
+        .route("/api/admin/update/start", post(update::start))
         .route("/api/admin/devices", get(admin::list_all_devices))
         // 高速信令与二进制帧中继 WebSocket
         .route("/ws/host/:device_id", get(relay::ws_host))

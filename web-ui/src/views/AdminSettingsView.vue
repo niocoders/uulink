@@ -40,17 +40,45 @@
       </div><p class="muted">帧率和画质是保存的默认策略，不代表实际测得性能；老客户端及已有会话可能不应用新值。</p>
       <button class="btn btn-primary" :disabled="saving || !loaded" @click="saveConfig">{{saving?'保存中…':'保存全局配置'}}</button>
     </section>
+    <section v-else-if="tab === 'update'" class="card detail">
+      <div class="section-head"><div><h3>系统更新</h3><p class="muted">只允许官方签名的正式版本；升级失败时恢复旧版本。</p></div><button class="btn" :disabled="updateBusy" @click="loadUpdateStatus">刷新状态</button></div>
+      <div v-if="updateError" class="notice error">{{updateError}}</div>
+      <dl><div><dt>当前服务端</dt><dd>v{{updateStatus.running_version || overview.version || '—'}}</dd></div><div><dt>最新正式版本</dt><dd>{{updateStatus.latest ? 'v'+updateStatus.latest : '尚未检查'}}</dd></div><div><dt>更新执行器</dt><dd>{{updateStatus.enabled ? '已配置' : '未配置 / 不支持'}}</dd></div><div><dt>当前状态</dt><dd>{{updateLabels[updateStatus.state] || '未知'}}</dd></div></dl>
+      <div class="notice">{{ updateStatus.message || '请先由服务器管理员安装可信升级执行器。' }}</div>
+      <p v-if="updateStatus.notes" class="muted notes">{{updateStatus.notes}}</p>
+      <p class="muted">活动会话：{{updateStatus.active_sessions ?? '—'}}。更新会短暂中断服务，先备份数据和配置；健康检查失败时自动恢复旧版本。</p>
+      <div class="section-head"><button class="btn" :disabled="updateBusy || !updateStatus.enabled || ['checking','applying','queued'].includes(updateStatus.state)" @click="checkUpdate">检查新版本</button>
+      <button class="btn btn-primary" :disabled="updateBusy || !updateStatus.enabled || updateStatus.state !== 'available' || !updateStatus.signed || updateStatus.active_sessions !== 0" @click="startServerUpdate">确认并安装签名更新</button></div>
+      <p v-if="!updateStatus.enabled" class="muted">仅支持已安装专用 Linux/systemd 升级器的标准部署。容器及 Windows 服务端暂使用运维工具手动更新。</p>
+    </section>
     <section v-else class="card detail"><h3>数据库与迁移</h3><div class="notice">当前实际存储引擎：SQLite</div><p>PostgreSQL / MySQL 驱动及迁移功能尚未完成，不提供假切换按钮。</p><ol><li>创建源库一致性备份</li><li>验证目标库与版本</li><li>试迁移并核对数据、主键和外键</li><li>暂停写入、确认切流，保留源库用于回滚</li></ol><p class="muted">数据库切换是一项独立运维操作，不随普通配置保存触发。</p></section>
   </div>
 </template>
 <script setup lang="ts">
-import { onMounted, reactive, ref, computed } from 'vue';
+import { onMounted, onUnmounted, reactive, ref, computed, watch } from 'vue';
 import { apiRequest, formatDeviceCode, type DeviceItem } from '../api';
 const emit = defineEmits<{(e:'open-remote',payload:{deviceId:string;password:string;openFiles:boolean}):void;(e:'open-mstsc',payload:{deviceId:string;password:string}):void;(e:'toast',msg:string):void}>();
-const tabs = [{id:'overview', label:'平台总览'},{id:'devices',label:'设备管理'},{id:'users',label:'用户管理'},{id:'settings',label:'全局配置'},{id:'database',label:'数据库'}];
+const tabs = [{id:'overview', label:'平台总览'},{id:'devices',label:'设备管理'},{id:'users',label:'用户管理'},{id:'settings',label:'全局配置'},{id:'database',label:'数据库'},{id:'update',label:'系统更新'}];
 const tab = ref('overview'), loading=ref(false), saving=ref(false), loaded=ref(false), loadError=ref(''), refreshed=ref(''), query=ref(''), userQuery=ref('');
 const overview = reactive({online_hosts:0,active_sessions:0,total_devices:0,total_users:0,db_mode:'sqlite',version:'',uptime_secs:0});
 const cfg = reactive({brand_name:'UULink 远程',public_url:'',allow_register:false,default_fps:60,default_quality:82});
+const updateStatus=reactive({enabled:false,running_version:'',latest:'',state:'idle',signed:false,message:'',notes:'',active_sessions:null as number|null});
+const updateLabels:Record<string,string>={idle:'待检查',checking:'正在检查',available:'有新版本',up_to_date:'已是最新',queued:'等待执行',applying:'正在升级',succeeded:'更新成功',failed:'更新失败',rolled_back:'已回滚',rollback_failed:'恢复未通过健康检查'};
+const updateBusy=ref(false),updateError=ref('');let updateTimer:number|undefined;
+async function loadUpdateStatus(){
+  if(updateBusy.value)return;updateBusy.value=true;
+  try{const data=await apiRequest('/api/admin/update/status');Object.assign(updateStatus,data);updateError.value='';}
+  catch(e:any){updateError.value=e.message||'无法连接更新状态服务';}
+  finally{updateBusy.value=false;}
+}
+async function checkUpdate(){try{await apiRequest('/api/admin/update/check',{method:'POST'});updateStatus.state='checking';updateStatus.message='已请求后台检查官方版本';await loadUpdateStatus()}catch(e:any){updateError.value=e.message||'检查失败'}}
+async function startServerUpdate(){
+  if(!updateStatus.signed||updateStatus.active_sessions!==0)return;
+  if(!window.confirm('升级至 v'+updateStatus.latest+'？将备份并短暂重启服务；请确保没有远控会话。'))return;
+  try{await apiRequest('/api/admin/update/start',{method:'POST',body:JSON.stringify({version:updateStatus.latest})});updateStatus.state='queued';updateStatus.message='升级请求已提交，请稍候。';await loadUpdateStatus()}catch(e:any){updateError.value=e.message||'升级请求失败'}
+}
+watch(tab,v=>{if(updateTimer)window.clearInterval(updateTimer);if(v==='update'){void loadUpdateStatus();updateTimer=window.setInterval(loadUpdateStatus,3000)}});
+onUnmounted(()=>{if(updateTimer)window.clearInterval(updateTimer)});
 const allDevices=ref<DeviceItem[]>([]);
 const allUsers=ref<{id:number;username:string;role:string;created_at:string}[]>([]);
 const filteredDevices=computed(()=>allDevices.value.filter(d=>[d.device_id,d.name,d.remark,d.os].join(' ').toLowerCase().includes(query.value.trim().toLowerCase())));
@@ -69,5 +97,5 @@ async function saveConfig(){if(saving.value)return;saving.value=true;try{await a
 onMounted(loadAll);
 </script>
 <style scoped>
-.admin-wrap{height:100%;overflow-y:auto;padding:24px 26px 36px;display:flex;flex-direction:column;gap:18px}.admin-head,.section-head{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}.admin-head h2{font-size:24px;margin:6px 0}.admin-head p,.muted{font-size:13px;color:var(--text-3);line-height:1.7}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.12em;color:var(--primary)}.tabs{display:flex;gap:8px;flex-wrap:wrap}.tabs .selected{background:var(--primary);color:#fff}.stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.stat-card{padding:18px;display:flex;flex-direction:column;gap:8px}.stat-card span,.stat-card small{font-size:13px;color:var(--text-3)}.stat-card strong{font-size:25px;color:var(--primary);line-height:1.2}.detail{padding:20px;margin-top:10px}.detail h3{margin:0 0 15px;font-size:16px}.cfg-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}th,td{text-align:left;padding:12px;border-bottom:1px solid var(--border)}th{color:var(--text-3);background:var(--bg-soft)}.search{max-width:220px}.notice{border-radius:8px;background:var(--bg-soft);padding:12px}.error{color:#d65b59}dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}dt{color:var(--text-3);font-size:13px}dd{margin:5px 0 0;font-weight:600}li{margin:8px 0}@media(max-width:780px){.admin-wrap{padding:14px}.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cfg-grid{grid-template-columns:1fr}.stat-card strong{font-size:22px}}
+.admin-wrap{height:100%;overflow-y:auto;padding:24px 26px 36px;display:flex;flex-direction:column;gap:18px}.admin-head,.section-head{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}.admin-head h2{font-size:24px;margin:6px 0}.admin-head p,.muted{font-size:13px;color:var(--text-3);line-height:1.7}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.12em;color:var(--primary)}.tabs{display:flex;gap:8px;flex-wrap:wrap}.tabs .selected{background:var(--primary);color:#fff}.stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.stat-card{padding:18px;display:flex;flex-direction:column;gap:8px}.stat-card span,.stat-card small{font-size:13px;color:var(--text-3)}.stat-card strong{font-size:25px;color:var(--primary);line-height:1.2}.detail{padding:20px;margin-top:10px}.detail h3{margin:0 0 15px;font-size:16px}.cfg-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}th,td{text-align:left;padding:12px;border-bottom:1px solid var(--border)}th{color:var(--text-3);background:var(--bg-soft)}.search{max-width:220px}.notice{border-radius:8px;background:var(--bg-soft);padding:12px}.error{color:#d65b59}.notes{white-space:pre-wrap;max-height:190px;overflow:auto}dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}dt{color:var(--text-3);font-size:13px}dd{margin:5px 0 0;font-weight:600}li{margin:8px 0}@media(max-width:780px){.admin-wrap{padding:14px}.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cfg-grid{grid-template-columns:1fr}.stat-card strong{font-size:22px}}
 </style>

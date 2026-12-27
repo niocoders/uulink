@@ -36,7 +36,10 @@ jobs:
       - name: Check source versions and requested release tag
         env:
           RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
-        run: node scripts/check-version.mjs "$RELEASE_TAG"
+        run: |
+          node scripts/check-version.mjs "$RELEASE_TAG"
+          bash -n scripts/install-server-updater.sh
+          python3 scripts/test_uulink_upgrade_worker.py
   build-server-linux:
     name: Server (Linux x86_64 Static MUSL)
     needs: verify-version
@@ -116,7 +119,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@1.99.0
 
       - name: Build Web UI for Tauri
         working-directory: web-ui
@@ -151,7 +154,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - uses: dtolnay/rust-toolchain@1.101.0
+      - uses: dtolnay/rust-toolchain@1.99.0
 
       - name: Install Linux GTK/WebKit & X11 build libraries
         run: |
@@ -202,40 +205,41 @@ jobs:
           path: release-files
           merge-multiple: true
 
-      - name: Verify release files & generate silent-updater latest.json
+      - name: Generate signed update manifest
         env:
           REL_TAG: ${{ inputs.release_tag || github.ref_name }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UULINK_UPDATE_SIGNING_KEY }}
         run: |
-          if [ ! -d release-files ] || [ -z "$(ls -A release-files)" ]; then
-            echo "[ERROR] 无可发布产物" >&2
-            exit 1
-          fi
-          SETUP_EXE="$(find release-files -maxdepth 1 -type f -name '*-setup.exe' | head -n 1 || true)"
-          if [ -n "$SETUP_EXE" ]; then
-            FILENAME="$(basename "$SETUP_EXE")"
-            VERSION="${REL_TAG#v}"
-            SHA256="$(sha256sum "$SETUP_EXE" | awk '{print $1}')"
-            SIZE="$(stat -c%s "$SETUP_EXE")"
-            PUB_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            RAW_URL="https://github.com/niocoders/uulink/releases/download/${REL_TAG}/${FILENAME}"
-            cat > release-files/latest.json <<EOF
-          {
-            "version": "${VERSION}",
-            "tag": "${REL_TAG}",
-            "published_at": "${PUB_AT}",
-            "windows_x64": {
-              "filename": "${FILENAME}",
-              "size": ${SIZE},
-              "sha256": "${SHA256}",
-              "url": "${RAW_URL}",
-              "mirror_urls": [
-                "https://gh-proxy.com/${RAW_URL}",
-                "https://ghfast.top/${RAW_URL}"
-              ]
-            }
-          }
-          EOF
-            cat release-files/latest.json
+          python3 - <<'PY'
+          import pathlib, hashlib, datetime, json, os, re
+          root=pathlib.Path('release-files')
+          tag=os.environ['REL_TAG']
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+',tag):
+              raise SystemExit('invalid release version tag')
+          version=tag[1:]
+          server=root/'uulink-server-linux-x86_64'
+          if not server.is_file():raise SystemExit('server artifact missing')
+          result={'version':version,'tag':tag,'published_at':datetime.datetime.now(datetime.timezone.utc).isoformat()}
+          def entry(file):
+              h=hashlib.sha256()
+              with file.open('rb') as f:
+                  for chunk in iter(lambda:f.read(1024*1024),b''):h.update(chunk)
+              return {'filename':file.name,'size':file.stat().st_size,'sha256':h.hexdigest(),
+                      'url':'https://github.com/niocoders/uulink/releases/download/'+tag+'/'+file.name}
+          result['server_linux_x64']=entry(server)
+          installers=sorted(root.glob('*-setup.exe'))
+          if installers:result['windows_x64']=entry(installers[0])
+          (root/'latest.json').write_text(json.dumps(result,separators=(',',':')),encoding='utf-8')
+          PY
+          if [[ -n "$UPDATE_SIGNING_KEY" ]]; then
+            umask 077
+            KEY_FILE="$(mktemp)"
+            trap 'rm -f "$KEY_FILE"' EXIT
+            printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY_FILE"
+            openssl dgst -sha256 -sign "$KEY_FILE" -out release-files/latest.json.sig release-files/latest.json
+            echo "Signed update manifest generated"
+          else
+            echo "::warning::No signing key configured; automatic update remains unavailable for this release."
           fi
           ls -lh release-files/
 

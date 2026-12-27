@@ -204,6 +204,11 @@ async fn handle_control_socket(
     let conn_id = Uuid::new_v4().to_string();
     let (mut ws_tx, mut ws_rx) = socket.split();
 
+    let gate=state.update_gate.lock().await;
+    if super::update::pending() {
+        let _=ws_tx.send(Message::Text(json!({"type":"error","message":"服务端正准备升级，请稍后再连接"}).to_string())).await;
+        return;
+    }
     let Some(host_ref) = state.hosts.get(&device_id) else {
         let _ = ws_tx
             .send(Message::Text(
@@ -236,6 +241,7 @@ async fn handle_control_socket(
     let viewer_id = Uuid::new_v4().to_string();
     let (tx, mut rx) = mpsc::unbounded_channel::<Message>();
     host_viewers.insert(viewer_id.clone(), tx.clone());
+    drop(gate);
 
     let ice_servers = state.config.read().await.ice_servers.clone();
     let _ = tx.send(Message::Text(
