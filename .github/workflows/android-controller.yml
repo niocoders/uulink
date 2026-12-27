@@ -15,6 +15,12 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Test origin validation and touch gestures
+        run: |
+          mkdir -p /tmp/uulink-origin-test
+          javac -d /tmp/uulink-origin-test android-controller/app/src/main/java/com/niocoders/uulink/controller/OriginPolicy.java scripts/AndroidOriginPolicyTest.java
+          java -cp /tmp/uulink-origin-test com.niocoders.uulink.controller.AndroidOriginPolicyTest
+          node --test scripts/test_touch_controller.mjs
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'

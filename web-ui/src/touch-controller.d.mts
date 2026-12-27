@@ -1,0 +1,10 @@
+export interface Point{x:number;y:number}
+export interface Box{left:number;top:number;width:number;height:number}
+export interface PadGesture{startX:number;startY:number;lastX:number;lastY:number;started:number;moved:boolean;dragging:boolean}
+export function clamp01(n:number):number;
+export function fittedRect(box:Box,frameWidth:number,frameHeight:number):Box;
+export function normalizedPoint(rect:Box,x:number,y:number):Point;
+export function cursorDelta(cursor:Point,dx:number,dy:number,width:number,height:number):Point;
+export function startPad(x:number,y:number,now:number,dragging?:boolean):PadGesture;
+export function stepPad(gesture:PadGesture,x:number,y:number):{gesture:PadGesture;dx:number;dy:number};
+export function shouldTap(gesture:PadGesture,now:number,cancelled?:boolean):boolean;

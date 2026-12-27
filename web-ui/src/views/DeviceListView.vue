@@ -140,6 +140,7 @@
             远程控制
           </button>
           <button
+            v-if="!androidShell"
             class="btn btn-mstsc btn-sm"
             style="flex: 1"
             :disabled="!dev.online"
@@ -150,6 +151,7 @@
           <button
             class="btn btn-sm"
             :disabled="!dev.online"
+            v-if="!androidShell"
             title="远程文件传输"
             @click="emit('open-remote', { deviceId: dev.device_id, password: '', openFiles: true })"
           >
@@ -177,6 +179,7 @@
 </template>
 
 <script setup lang="ts">
+const androidShell=navigator.userAgent.includes('UULinkAndroidController/');
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
   apiRequest,

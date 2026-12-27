@@ -148,7 +148,7 @@
             <span class="accent-bar blue"></span>
             <span>远程控制设备</span>
           </div>
-          <span class="hint-tag">支持网页直控 & Windows MSTSC</span>
+          <span class="hint-tag">{{androidShell?'Android 控制端 · 仅支持网页直控':'支持网页直控 & Windows MSTSC'}}</span>
         </div>
 
         <div class="connect-form">
@@ -184,6 +184,7 @@
               <span>远程连接</span>
             </button>
             <button
+              v-if="!androidShell"
               class="btn btn-mstsc btn-lg"
               style="flex: 1"
               :disabled="!cleanRemoteCode"
@@ -252,8 +253,8 @@
             <div class="rt-code mono">{{ formatDeviceCode(item.id) }}</div>
             <div class="rt-links">
               <span @click.stop="quickConnectRecent(item.id)">在线连接</span>
-              <i>·</i>
-              <span @click.stop="emit('open-mstsc', { deviceId: item.id, password: remotePwd })">
+              <i v-if="!androidShell">·</i>
+              <span v-if="!androidShell" @click.stop="emit('open-mstsc', { deviceId: item.id, password: remotePwd })">
                 MSTSC
               </span>
             </div>
@@ -297,6 +298,7 @@ const emit = defineEmits<{
 }>();
 
 const isDesktop = desktopBridge.isDesktop();
+const androidShell=navigator.userAgent.includes('UULinkAndroidController/');
 const hostInfo = ref<HostInfo | null>(null);
 const hidePwd = ref(true);
 const remoteCode = ref('');

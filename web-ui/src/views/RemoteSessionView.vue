@@ -45,7 +45,7 @@
           v-if="monitors.length > 1"
           v-model.number="currentMonitor"
           class="hud-sel"
-          @change="pushQualityConfig"
+          @change="changeMonitor"
         >
           <option
             v-for="m in monitors"
@@ -79,6 +79,8 @@
         <button
           class="hud-action"
           :class="{ on: showFiles }"
+          :disabled="androidShell"
+          :title="androidShell ? 'Android 原生文件选择和下载尚未支持' : '文件传输'"
           @click="toggleFilesDrawer"
         >
           文件传输
@@ -101,6 +103,7 @@
 
         <button
           class="hud-action mstsc"
+          :disabled="androidShell"
           @click="emit('switch-mstsc', { deviceId, password })"
         >
           转 MSTSC
@@ -108,6 +111,7 @@
 
         <button
           class="hud-action"
+          :disabled="androidShell"
           @click="toggleFullscreen"
         >
           {{ isFullscreen ? '退出全屏' : '全屏' }}
@@ -176,6 +180,7 @@
         @keydown.prevent="onKeyDown"
         @keyup.prevent="onKeyUp"
       ></canvas>
+      <div v-if="touchControls && touchMode==='pad' && ready" class="pad-cursor" :style="padMarker" aria-hidden="true"></div>
 
       <div
         v-if="connecting || statusText"
@@ -193,26 +198,31 @@
       </div>
     </div>
 
-    <div v-if="touchControls && !connecting" class="touch-toolbar" aria-label="移动端控制">
-      <button class="hud-action" :class="{on: touchRight}" @click="touchRight = !touchRight">{{ touchRight ? '下一次触摸：右键' : '右键' }}</button>
-      <button class="hud-action" @click="sendJson({type:'mouse_wheel',dx:0,dy:-120})">向上滚动</button>
-      <button class="hud-action" @click="sendJson({type:'mouse_wheel',dx:0,dy:120})">向下滚动</button>
+    <div v-if="touchControls && ready" class="touch-toolbar" aria-label="移动端控制">
+      <button class="hud-action" @click="switchTouchMode">{{touchMode==='pad'?'触控板':'直接触控'}} ↔</button>
+      <button class="hud-action" :class="{on: touchRight}" @click="touchRight = !touchRight; dragNext=false">{{touchRight?'右键已准备':'右键'}}</button>
+      <button v-if="touchMode==='pad'" class="hud-action" :class="{on:dragNext}" @click="dragNext=!dragNext;touchRight=false">{{dragNext?'下次拖动':'拖动'}}</button>
+      <button class="hud-action" aria-label="向上滚动" @click="sendJson({type:'mouse_wheel',dx:0,dy:-120})">滚动 ↑</button>
+      <button class="hud-action" aria-label="向下滚动" @click="sendJson({type:'mouse_wheel',dx:0,dy:120})">滚动 ↓</button>
       <button class="hud-action" @click="showMobileText = !showMobileText">文本</button>
+      <button class="hud-action" @click="showShortcuts=!showShortcuts;hudCollapsed=false">快捷键</button>
       <button class="hud-action quit" @click="emit('close')">结束远控</button>
+      <small class="pad-hint">{{touchMode==='pad'?'滑动移动光标，轻点点击；拖动需先点按钮':'触摸屏幕位置直接操作'}}</small>
     </div>
-    <div v-if="showMobileText && !connecting" class="mobile-text-panel">
+    <div v-if="showMobileText && ready" class="mobile-text-panel">
       <label for="mobile-text">输入文本并手动发送至远程剪贴板</label>
       <textarea id="mobile-text" v-model="mobileText" maxlength="4096" rows="3" placeholder="输入文本"></textarea>
       <div class="mobile-text-actions">
         <button class="hud-action" @click="sendMobileText" :disabled="!mobileText">发送到剪贴板</button>
         <button class="hud-action" @click="sendCombo(['Control','v'])">粘贴</button>
-        <button class="hud-action" @click="showMobileText = false">关闭</button>
-      </div><small>发送后，请确认远程文本输入位置，再点击粘贴。请勿在此输入不应共享的信息。</small>
+        <button class="hud-action" @click="requestClipboard">读取远程剪贴板</button>
+        <button class="hud-action" @click="showMobileText = false; remoteText=null">关闭</button>
+      </div><template v-if="remoteText!==null"><label>远程剪贴板（仅在当前会话中显示）</label><textarea :value="remoteText" readonly rows="3"></textarea><button class="hud-action" @click="copyRemoteText">复制到本机</button></template><small>发送后，请确认远程文本输入位置，再点击粘贴。请勿在此输入不应共享的信息。</small>
     </div>
 
     <!-- 远程文件传输抽屉 -->
     <aside
-      v-if="showFiles"
+      v-if="showFiles && !androidShell"
       class="file-drawer"
     >
       <div class="fd-head">
@@ -274,6 +284,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { apiRequest, getWsBaseUrl, LS_DEFAULT_PRESET } from '../api';
+import {fittedRect,normalizedPoint,cursorDelta,startPad,stepPad,shouldTap,type PadGesture} from '../touch-controller.mjs';
 
 const props = defineProps<{
   deviceId: string;
@@ -344,8 +355,16 @@ let lastMoveTs = 0;
 let rendering = false;
 let pendingFrame: Blob | null = null;
 let disposed = false;
+let terminalReason='';
+const ready=computed(()=>!connecting.value&&!statusText.value&&!terminalReason);
+const androidShell=navigator.userAgent.includes('UULinkAndroidController/');
 const touchControls = ref(window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0);
 const touchRight = ref(false), showMobileText = ref(false), mobileText = ref('');
+const remoteText=ref<string|null>(null);let clipboardPending=false;
+const touchMode=ref<'pad'|'direct'>('pad'),dragNext=ref(false);
+const padCursor=ref({x:.5,y:.5}),padMarker=ref({left:'50%',top:'50%'});
+let padGesture:{id:number;monitor:number;gesture:PadGesture}|null=null;
+let resizeObserver:ResizeObserver|null=null;
 let activePointer: { id: number; button: string; x: number; y: number; monitor: number } | null = null;
 const pressedKeys = new Map<string, {key:string;code:string}>();
 
@@ -497,15 +516,55 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
   }
 }
 
-function getNormCoords(e: MouseEvent) {
-  const canvas = canvasRef.value;
-  if (!canvas) return { x: 0, y: 0 };
-  const rect = canvas.getBoundingClientRect();
-  const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-  const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
-  return { x, y };
+function imageRect(){
+  const canvas=canvasRef.value;if(!canvas)return null;
+  return fittedRect(canvas.getBoundingClientRect(),canvas.width,canvas.height);
 }
-
+function getNormCoords(e: MouseEvent) {
+  const rect=imageRect();return rect?normalizedPoint(rect,e.clientX,e.clientY):{x:0,y:0};
+}
+function updatePadMarker(){
+  const rect=imageRect();if(rect)padMarker.value={left:(rect.left+rect.width*padCursor.value.x)+'px',top:(rect.top+rect.height*padCursor.value.y)+'px'};
+}
+function resetPadCursor(){padCursor.value={x:.5,y:.5};updatePadMarker();}
+function sendPadMove(){
+  if(!padGesture)return;
+  sendWs({type:'mouse_move',...padCursor.value,monitor:padGesture.monitor});
+}
+function startPadPointer(e:PointerEvent){
+  const rect=imageRect();if(!rect)return;
+  if(e.clientX<rect.left||e.clientX>rect.left+rect.width||e.clientY<rect.top||e.clientY>rect.top+rect.height)return;
+  const dragging=dragNext.value;dragNext.value=false;
+  padGesture={id:e.pointerId,monitor:currentMonitor.value,gesture:startPad(e.clientX,e.clientY,performance.now(),dragging)};
+  if(dragging)sendWs({type:'mouse_down',...padCursor.value,button:'left',monitor:padGesture.monitor});
+  try{canvasRef.value?.setPointerCapture(e.pointerId)}catch{}
+}
+function movePadPointer(e:PointerEvent,force=false){
+  if(!padGesture||padGesture.id!==e.pointerId)return;
+  const rect=imageRect();if(!rect)return;
+  const step=stepPad(padGesture.gesture,e.clientX,e.clientY);padGesture.gesture=step.gesture;
+  if(step.dx||step.dy){
+    padCursor.value=cursorDelta(padCursor.value,step.dx,step.dy,rect.width,rect.height);updatePadMarker();
+  }
+  const now=performance.now();
+  if(force||((step.dx||step.dy)&&now-lastMoveTs>=12)){lastMoveTs=now;sendPadMove();}
+}
+function releasePadPointer(e?:PointerEvent,cancelled=true){
+  const p=padGesture;if(!p||(e&&p.id!==e.pointerId))return;
+  if(e&&!cancelled)movePadPointer(e,true);
+  padGesture=null;
+  if(p.gesture.dragging)sendWs({type:'mouse_up',...padCursor.value,button:'left',monitor:p.monitor});
+  else if(shouldTap(p.gesture,performance.now(),cancelled)){
+    const button=touchRight.value?'right':'left';touchRight.value=false;
+    sendWs({type:'mouse_down',...padCursor.value,button,monitor:p.monitor});
+    sendWs({type:'mouse_up',...padCursor.value,button,monitor:p.monitor});
+  }
+  try{if(canvasRef.value?.hasPointerCapture(p.id))canvasRef.value.releasePointerCapture(p.id)}catch{}
+}
+function switchTouchMode(){
+  releaseInputs();dragNext.value=false;touchRight.value=false;touchMode.value=touchMode.value==='pad'?'direct':'pad';resetPadCursor();
+}
+function changeMonitor(){releaseInputs();dragNext.value=false;touchRight.value=false;resetPadCursor();pushQualityConfig();}
 function onMouseMove(e: MouseEvent) {
   const now = performance.now();
   if (now - lastMoveTs < 12) return;
@@ -521,9 +580,13 @@ function mapButton(btn: number): string {
 }
 
 function onPointerDown(e: PointerEvent) {
-  if (connecting.value || activePointer || !e.isPrimary) return;
+  if (!ready.value) return;
+  if(!e.isPrimary){releaseInputs();return;}
+  if(activePointer||padGesture)return;
+  if(e.pointerType==='touch'&&touchMode.value==='pad'){e.preventDefault();startPadPointer(e);return;}
   if (e.pointerType !== 'mouse') e.preventDefault();
   else canvasRef.value?.focus();
+  const rect=imageRect();if(rect&&(e.clientX<rect.left||e.clientX>rect.left+rect.width||e.clientY<rect.top||e.clientY>rect.top+rect.height))return;
   const {x,y}=getNormCoords(e);
   const button=e.pointerType === 'touch' && touchRight.value ? 'right' : mapButton(e.button);
   if (e.pointerType === 'touch') touchRight.value=false;
@@ -532,7 +595,8 @@ function onPointerDown(e: PointerEvent) {
   sendJson({type:'mouse_down',x,y,button,monitor:currentMonitor.value});
 }
 function onPointerMove(e: PointerEvent) {
-  if (connecting.value) return;
+  if (!ready.value) return;
+  if(padGesture){e.preventDefault();movePadPointer(e);return;}
   if (activePointer) {
     if(activePointer.id!==e.pointerId)return;
     const {x,y}=getNormCoords(e);activePointer.x=x;activePointer.y=y;
@@ -548,15 +612,15 @@ function releasePointer(e?: PointerEvent) {
   sendJson({type:'mouse_up',x:coords.x,y:coords.y,button:p.button,monitor:p.monitor});
   try{if(canvasRef.value?.hasPointerCapture(p.id))canvasRef.value.releasePointerCapture(p.id)}catch{}
 }
-function onPointerUp(e:PointerEvent){if(e.pointerType!=='mouse')e.preventDefault();releasePointer(e)}
-function onPointerCancel(e:PointerEvent){releasePointer(e)}
+function onPointerUp(e:PointerEvent){if(e.pointerType!=='mouse')e.preventDefault();if(padGesture)releasePadPointer(e,false);else releasePointer(e)}
+function onPointerCancel(e:PointerEvent){releasePadPointer(e,true);releasePointer(e)}
 function releaseInputs(){
-  releasePointer();
+  releasePadPointer();releasePointer();
   for(const v of pressedKeys.values())sendJson({type:'key_up',...v});
   pressedKeys.clear();
 }
 function sendMobileText(){
-  if(!mobileText.value || connecting.value)return;
+  if(!mobileText.value || !ready.value)return;
   sendJson({type:'clipboard_set',text:mobileText.value});
   mobileText.value='';
   emit('toast','已请求写入远程剪贴板；请确认目标输入位置后粘贴');
@@ -566,7 +630,7 @@ function onWheel(e: WheelEvent) {
 }
 
 function onKeyDown(e: KeyboardEvent) {
-  if (connecting.value || e.repeat) return;
+  if (!ready.value || e.repeat) return;
   pressedKeys.set(e.code || e.key, {key:e.key,code:e.code});
   sendJson({ type: 'key_down', key: e.key, code: e.code });
 }
@@ -606,23 +670,34 @@ function pushQualityConfig() {
   });
 }
 
+function requestClipboard(){
+  if(!ready.value)return;
+  clipboardPending=true;remoteText.value=null;showMobileText.value=true;sendWs({type:'clipboard_get'});
+}
+async function copyRemoteText(){
+  if(remoteText.value===null)return;
+  try{await navigator.clipboard.writeText(remoteText.value);emit('toast','已复制到本机剪贴板')}
+  catch{emit('toast','本机剪贴板不可用，请长按文本手动复制')}
+}
 async function syncClipboard() {
+  if(!ready.value)return;
+  if(touchControls.value){showMobileText.value=true;return;}
   try {
     const text = await navigator.clipboard.readText();
     if (text) {
       sendJson({ type: 'clipboard_set', text });
-      emit('toast', '本地剪贴板已同步到远程主机');
+      emit('toast', '已请求写入远程剪贴板');
     } else {
-      sendJson({ type: 'clipboard_get' });
+      requestClipboard();
     }
   } catch {
-    sendJson({ type: 'clipboard_get' });
+    requestClipboard();
   }
 }
 
 function toggleFilesDrawer() {
   showFiles.value = !showFiles.value;
-  if (showFiles.value) {
+  if (showFiles.value && !androidShell) {
     requestFileList(remoteDir.value);
   }
 }
@@ -680,19 +755,20 @@ function toggleFullscreen() {
 }
 
 async function renderFrame(blob: Blob) {
-  if (disposed) return;
+  if (disposed || terminalReason) return;
   if (blob.size > 16 * 1024 * 1024) return;
   if (rendering) { pendingFrame = blob; return; }
   rendering = true;
   try {
     const bmp = await createImageBitmap(blob);
     const canvas = canvasRef.value;
-    if (canvas) {
+    if (canvas && !disposed && !terminalReason) {
       if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
         canvas.width = bmp.width;
         canvas.height = bmp.height;
         canvasW.value = bmp.width;
         canvasH.value = bmp.height;
+        requestAnimationFrame(updatePadMarker);
       }
       const ctx = canvas.getContext('2d');
       ctx?.drawImage(bmp, 0, 0);
@@ -711,10 +787,12 @@ async function renderFrame(blob: Blob) {
   }
 }
 
-function onVisibilityChange() { if(document.hidden) releaseInputs(); }
+function onVisibilityChange(){if(document.hidden){releaseInputs();if(touchControls.value){emit('toast','移动端离开前台，已结束远控');emit('close')}}}
 onMounted(async () => {
   window.addEventListener('blur',releaseInputs);
   document.addEventListener('visibilitychange',onVisibilityChange);
+  if(canvasRef.value&&typeof ResizeObserver!=='undefined'){resizeObserver=new ResizeObserver(updatePadMarker);resizeObserver.observe(canvasRef.value);}
+  window.addEventListener('resize',updatePadMarker);
   let ticket:string;
   try{
     const result=await apiRequest<{ticket:string}>(`/api/devices/${encodeURIComponent(props.deviceId)}/control-ticket`,{method:'POST'});
@@ -736,6 +814,7 @@ onMounted(async () => {
   };
 
   ws.onmessage = (ev) => {
+    if(disposed||terminalReason)return;
     if (ev.data instanceof Blob) {
       // Mixed transport hosts may send duplicate relay frames. Fall back if P2P stops delivering.
       if(lastP2pAt>0 && performance.now()-lastP2pAt<1500)return;
@@ -755,7 +834,7 @@ onMounted(async () => {
         statusText.value = '握手成功，正在加载远程桌面画面...';
         pushQualityConfig();
         startP2pHandshake(msg.ice_servers || []);
-        if (props.openFiles) requestFileList('.');
+        if (props.openFiles && !androidShell) requestFileList('.');
       } else if (msg.type === 'p2p_answer' && msg.sdp && pc) {
         pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
           .then(async () => {
@@ -793,12 +872,12 @@ onMounted(async () => {
         } else {
           emit('toast', `下载失败: ${msg.error || '未知错误'}`);
         }
-      } else if (msg.type === 'clipboard_data' && msg.text) {
-        navigator.clipboard?.writeText(msg.text).catch(() => {});
-        emit('toast', '已获取远程主机剪贴板');
+      } else if (msg.type === 'clipboard_data' && clipboardPending) {
+        clipboardPending=false;remoteText.value=String(msg.text||'').slice(0,65536);showMobileText.value=true;
+        emit('toast',remoteText.value?'已读取远程剪贴板，确认后可复制':'远程剪贴板为空');
       } else if (msg.type === 'error' || msg.type === 'host_offline') {
-        statusText.value = msg.message || '远程设备已离线';
-        connecting.value = true;
+        terminalReason=msg.message || '远程设备已离线';statusText.value=terminalReason;connecting.value=true;
+        releaseInputs();closeP2p();ws?.close();
       }
     } catch {
       // ignore
@@ -811,12 +890,12 @@ onMounted(async () => {
     if (pingTimer) clearInterval(pingTimer);
     if (fpsTimer) clearInterval(fpsTimer);
     if (!disposed) {
-      statusText.value = '连接已断开，请关闭会话后重新连接';
+      terminalReason=terminalReason||'连接已断开，请关闭会话后重新连接';statusText.value=terminalReason;
       connecting.value = true;
     }
   };
   ws.onerror = () => {
-    statusText.value = '无法连接服务器，请检查「设置 - 服务器设置」';
+    terminalReason='无法连接服务器，请检查「设置 - 服务器设置」';statusText.value=terminalReason;
     connecting.value = true;
   };
 });
@@ -825,6 +904,7 @@ onUnmounted(() => {
   releaseInputs();
   window.removeEventListener('blur',releaseInputs);
   document.removeEventListener('visibilitychange',onVisibilityChange);
+  window.removeEventListener('resize',updatePadMarker);resizeObserver?.disconnect();remoteText.value=null;mobileText.value='';clipboardPending=false;
   disposed = true;
   pendingFrame = null;
   if (pingTimer) clearInterval(pingTimer);
@@ -1056,9 +1136,11 @@ onUnmounted(() => {
   color: var(--text-3);
   font-size: 12px;
 }
- .touch-toolbar{display:flex;gap:6px;position:fixed;z-index:1610;bottom:max(12px,env(safe-area-inset-bottom));left:12px;right:12px;justify-content:center;flex-wrap:wrap;padding:8px;border-radius:15px;background:#111927e8;border:1px solid #566579}
+ .touch-toolbar{display:flex;gap:6px;position:relative;flex-shrink:0;z-index:1610;margin:4px 8px max(4px,env(safe-area-inset-bottom));justify-content:center;flex-wrap:wrap;padding:8px;border-radius:15px;background:#111927e8;border:1px solid #566579}
+.pad-hint{width:100%;text-align:center;color:#b8c8d8;font-size:11px}
+.pad-cursor{position:fixed;z-index:1550;pointer-events:none;transform:translate(-50%,-50%);width:18px;height:18px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 0 2px #00a97a,0 2px 8px #000;background:#00a97a66}
 .touch-toolbar .hud-action,.mobile-text-actions .hud-action{min-height:42px;font-size:13px;border-radius:10px}
-.mobile-text-panel{position:fixed;z-index:1620;bottom:80px;left:12px;right:12px;max-width:520px;margin:auto;background:#172232;color:#fff;padding:14px;border:1px solid #617085;border-radius:15px;display:flex;flex-direction:column;gap:9px}
+.mobile-text-panel{position:fixed;z-index:1620;bottom:110px;left:12px;right:12px;max-width:520px;max-height:55dvh;overflow-y:auto;margin:auto;background:#172232;color:#fff;padding:14px;border:1px solid #617085;border-radius:15px;display:flex;flex-direction:column;gap:9px}
 .mobile-text-panel textarea{font:inherit;resize:vertical;min-height:78px;padding:10px;border-radius:10px}.mobile-text-actions{display:flex;gap:7px;flex-wrap:wrap}.mobile-text-panel small{color:#c7d1df}
-@media(max-width:850px),(pointer:coarse){.hud-wrap{left:8px;right:8px;transform:none;align-items:stretch;top:max(8px,env(safe-area-inset-top))}.hud-bar,.shortcut-bar{width:100%;max-width:100%;overflow-x:auto;flex-wrap:nowrap;border-radius:14px;white-space:nowrap;scrollbar-width:thin}.hud-action,.hud-sel{flex-shrink:0;min-height:36px}.hud-stat{flex-shrink:0}.hud-mini{align-self:center}.stage{padding:62px 0 100px}.file-drawer{max-width:100vw!important;width:min(440px,100vw)!important}}
+@media(max-width:850px),(pointer:coarse){.hud-wrap{left:8px;right:8px;transform:none;align-items:stretch;top:max(8px,env(safe-area-inset-top))}.hud-bar,.shortcut-bar{width:100%;max-width:100%;overflow-x:auto;flex-wrap:nowrap;border-radius:14px;white-space:nowrap;scrollbar-width:thin}.hud-action,.hud-sel{flex-shrink:0;min-height:36px}.hud-stat{flex-shrink:0}.hud-mini{align-self:center}.stage{padding:52px 0 0;min-height:0;box-sizing:border-box}.file-drawer{max-width:100vw!important;width:min(440px,100vw)!important}}
 </style>

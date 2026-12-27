@@ -444,6 +444,7 @@ import SettingsView from './views/SettingsView.vue';
 import SetupWizard from './views/SetupWizard.vue';
 
 const isDesktop = desktopBridge.isDesktop();
+const androidShell=navigator.userAgent.includes('UULinkAndroidController/');
 const brandName = ref('UULink 远程');
 const serverVersion = ref('0.4.0');
 const allowRegister = ref(true);
@@ -576,6 +577,7 @@ async function logout() {
 
 async function openRemoteSession(payload: { deviceId: string; password: string; openFiles: boolean }) {
   if(controllerOpening || activeSession.value)return;
+  if(androidShell&&payload.openFiles){showToast('Android 文件选择和下载尚未支持');return;}
   controllerOpening=true;
   try{await desktopBridge.setControllerBusy(true);activeSession.value=payload;}
   catch(e){showToast(String(e))}
@@ -588,6 +590,7 @@ async function closeRemoteSession(){
 }
 
 async function openMstscTunnel(payload: { deviceId: string; password: string }) {
+  if(androidShell){showToast('Android 控制端暂不支持 MSTSC');return;}
   try{await desktopBridge.markRdpUsed();}catch(e){showToast(String(e));return;}
   mstscModal.visible = true;
   mstscModal.loading = true;
