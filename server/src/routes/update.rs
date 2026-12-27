@@ -66,6 +66,7 @@ pub async fn status(State(state):State<AppState>,AdminUser(_admin):AdminUser)->J
     let mut v=read_worker_status();
     if !v.is_object(){v=json!({"state":"unknown"})}
     v["enabled"]=json!(enabled());
+    v["database_supported"]=json!(state.require_db().await.ok().is_some_and(|db|db.kind().as_str()=="sqlite"));
     v["running_version"]=json!(env!("CARGO_PKG_VERSION"));
     v["active_sessions"]=json!(state.hosts.iter().map(|h|h.viewers.len()).sum::<usize>()+state.rdp_streams.len());
     if enabled()&&root().join("requests/check").exists(){v["state"]=json!("checking")}
@@ -85,6 +86,9 @@ pub async fn start(State(state):State<AppState>,AdminUser(_admin):AdminUser,Json
     let current=version_tuple(env!("CARGO_PKG_VERSION")).ok_or_else(||error(StatusCode::SERVICE_UNAVAILABLE,"当前版本格式不可升级"))?;
     if target<=current{return Err(error(StatusCode::BAD_REQUEST,"仅允许升级到更高的正式版本"))}
     if pending() || root().join("requests/check").exists() || busy_sessions(&state){return Err(error(StatusCode::CONFLICT,"存在远控会话或升级任务，请先结束会话"))}
+    if !state.require_db().await.ok().is_some_and(|db|db.kind().as_str()=="sqlite"){
+        return Err(error(StatusCode::CONFLICT,"当前自动程序升级仅支持标准 SQLite；外部数据库需先采用专用一致性备份与恢复方案"))
+    }
     let status=read_worker_status();
     if status.get("state").and_then(Value::as_str)!=Some("available") || status.get("latest").and_then(Value::as_str)!=Some(req.version.as_str()) || status.get("signed").and_then(Value::as_bool)!=Some(true){
         return Err(error(StatusCode::CONFLICT,"请先确认官方发布包含签名的可用新版本"));

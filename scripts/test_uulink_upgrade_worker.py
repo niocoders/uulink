@@ -16,7 +16,7 @@ class UpgradeTests(unittest.TestCase):
             subprocess.run(["openssl","genpkey","-algorithm","RSA","-pkeyopt","rsa_keygen_bits:2048","-out",str(key)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             subprocess.run(["openssl","pkey","-in",str(key),"-pubout","-out",str(pub)],check=True,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             body=b"\x7fELF-synthetic-package";b.write_bytes(body)
-            m.write_text(json.dumps({"version":"0.4.2","tag":"v0.4.2","server_linux_x64":{"filename":w.ASSET,"size":len(body),"sha256":hashlib.sha256(body).hexdigest()}}))
+            m.write_text(json.dumps({"version":"0.4.2","tag":"v0.4.2","server_linux_x64":{"filename":w.ASSET,"size":len(body),"sha256":hashlib.sha256(body).hexdigest(),"url":w.DOWNLOAD+"/v0.4.2/"+w.ASSET}}))
             subprocess.run(["openssl","dgst","-sha256","-sign",str(key),"-out",str(s),str(m)],check=True)
             with patch.object(w,"KEY",pub),patch.object(w,"trusted_key",return_value=True):
                 w.verify_package(b,m,s,"0.4.2")
@@ -26,6 +26,23 @@ class UpgradeTests(unittest.TestCase):
                 b.write_bytes(body);m.write_text(m.read_text()+" ") 
                 with self.assertRaises(subprocess.CalledProcessError):w.verify_package(b,m,s,"0.4.2")
 
+    def test_archive_detects_content_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d);data=root/"data";data.mkdir();(data/"uulink.db").write_bytes(b"before")
+            archive=root/"backup.tar.gz"
+            subprocess.run(["tar","-C",str(root),"-czf",str(archive),"data"],check=True)
+            with patch.multiple(w,DATA=data,INSTALL=root):
+                w.verify_archive(archive)
+                (data/"uulink.db").write_bytes(b"changed")
+                with self.assertRaises(RuntimeError):w.verify_archive(archive)
+    def test_check_refuses_unverified_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d)
+            release={"latest":"0.4.2","signed":True,"notes":"candidate"}
+            with patch.object(w,"ROOT",root),patch.object(w,"health",return_value={"version":"0.4.1"}),patch.object(w,"release",return_value=release),patch.object(w,"fetch"),patch.object(w,"verify_manifest",side_effect=RuntimeError("invalid")):
+                w.check()
+            state=json.loads((root/"status.json").read_text())
+            self.assertEqual(state["state"],"available");self.assertFalse(state["signed"])
     def test_symlink_request_rejected(self):
         with tempfile.TemporaryDirectory() as d:
             root=pathlib.Path(d);(root/"requests").mkdir();source=root/"outside";source.write_text("0.4.2")
@@ -47,7 +64,7 @@ class UpgradeTests(unittest.TestCase):
                 if args[0] in ("systemctl","restorecon"):return
                 return w_real(args,timeout)
             def fake_health(path="/api/health"):
-                return {"version":"0.4.1"} if path=="/api/health" else {"initialized":True}
+                return {"version":"0.4.1"} if path=="/api/health" else {"initialized":True,"db_mode":"sqlite"}
             def fake_wait(expected,initialized):
                 if expected=="0.4.2":
                     (data/"uulink.db").write_bytes(b"new database")

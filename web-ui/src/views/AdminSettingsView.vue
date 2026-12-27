@@ -61,7 +61,8 @@
       <p v-if="updateStatus.notes" class="muted notes">{{updateStatus.notes}}</p>
       <p class="muted">活动会话：{{updateStatus.active_sessions ?? '—'}}。更新会短暂中断服务，先备份数据和配置；健康检查失败时自动恢复旧版本。</p>
       <div class="section-head"><button class="btn" :disabled="updateBusy || !updateStatus.enabled || ['checking','applying','queued'].includes(updateStatus.state)" @click="checkUpdate">检查新版本</button>
-      <button class="btn btn-primary" :disabled="updateBusy || !updateStatus.enabled || updateStatus.state !== 'available' || !updateStatus.signed || updateStatus.active_sessions !== 0" @click="startServerUpdate">确认并安装签名更新</button></div>
+      <button class="btn btn-primary" :disabled="updateBusy || !updateStatus.enabled || !updateStatus.database_supported || updateStatus.state !== 'available' || !updateStatus.signed || updateStatus.active_sessions !== 0" @click="startServerUpdate">确认并安装签名更新</button></div>
+      <p v-if="updateStatus.enabled && !updateStatus.database_supported" class="notice">当前数据库引擎不支持自动程序升级：可检查版本，但必须先由管理员制定并验证专用备份/恢复方案。</p>
       <p v-if="!updateStatus.enabled" class="muted">仅支持已安装专用 Linux/systemd 升级器的标准部署。容器及 Windows 服务端暂使用运维工具手动更新。</p>
     </section>
     <section v-else class="card detail">
@@ -91,7 +92,7 @@ const tabs = [{id:'overview', label:'平台总览'},{id:'devices',label:'设备�
 const tab = ref('overview'), loading=ref(false), saving=ref(false), loaded=ref(false), loadError=ref(''), refreshed=ref(''), query=ref(''), userQuery=ref('');
 const overview = reactive({online_hosts:0,active_sessions:0,total_devices:0,total_users:0,db_mode:'sqlite',version:'',uptime_secs:0});
 const cfg = reactive({brand_name:'UULink 远程',public_url:'',allow_register:false,default_fps:60,default_quality:82,max_fps:120,max_quality:96,max_bitrate_mbps:50});
-const updateStatus=reactive({enabled:false,running_version:'',latest:'',state:'idle',signed:false,message:'',notes:'',active_sessions:null as number|null});
+const updateStatus=reactive({enabled:false,database_supported:false,running_version:'',latest:'',state:'idle',signed:false,message:'',notes:'',active_sessions:null as number|null});
 const updateLabels:Record<string,string>={idle:'待检查',checking:'正在检查',available:'有新版本',up_to_date:'已是最新',queued:'等待执行',applying:'正在升级',succeeded:'更新成功',failed:'更新失败',rolled_back:'已回滚',rollback_failed:'恢复未通过健康检查'};
 const updateBusy=ref(false),updateError=ref('');let updateTimer:number|undefined;
 async function loadUpdateStatus(){
@@ -102,7 +103,7 @@ async function loadUpdateStatus(){
 }
 async function checkUpdate(){try{await apiRequest('/api/admin/update/check',{method:'POST'});updateStatus.state='checking';updateStatus.message='已请求后台检查官方版本';await loadUpdateStatus()}catch(e:any){updateError.value=e.message||'检查失败'}}
 async function startServerUpdate(){
-  if(!updateStatus.signed||updateStatus.active_sessions!==0)return;
+  if(!updateStatus.signed||!updateStatus.database_supported||updateStatus.active_sessions!==0)return;
   if(!window.confirm('升级至 v'+updateStatus.latest+'？将备份并短暂重启服务；请确保没有远控会话。'))return;
   try{await apiRequest('/api/admin/update/start',{method:'POST',body:JSON.stringify({version:updateStatus.latest})});updateStatus.state='queued';updateStatus.message='升级请求已提交，请稍候。';await loadUpdateStatus()}catch(e:any){updateError.value=e.message||'升级请求失败'}
 }

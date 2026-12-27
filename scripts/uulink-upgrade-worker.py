@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import tarfile
 import time
 
 ROOT = pathlib.Path("/var/lib/uulink-updater")
@@ -73,20 +74,30 @@ def trusted_key():
         return stat.S_ISREG(s.st_mode) and s.st_uid==0 and not(s.st_mode & 0o022)
     except OSError:return False
 
-def verify_package(binary,manifest,sig,target):
+def verify_manifest(manifest,sig,target):
     if not trusted_key():raise RuntimeError("trusted local public key not configured")
     run(["openssl","dgst","-sha256","-verify",str(KEY),"-signature",str(sig),str(manifest)])
     doc=json.loads(manifest.read_text(encoding="utf-8"))
     if doc.get("version")!=target or doc.get("tag")!="v"+target:raise RuntimeError("signed manifest version mismatch")
     asset=doc.get("server_linux_x64")
-    if not isinstance(asset,dict) or asset.get("filename")!=ASSET or asset.get("size")!=binary.stat().st_size:
+    if not isinstance(asset,dict) or asset.get("filename")!=ASSET:
         raise RuntimeError("signed manifest asset mismatch")
+    size=asset.get("size");digest=asset.get("sha256")
+    if type(size) is not int or not 4<=size<=200*1024*1024 or not isinstance(digest,str) or not re.fullmatch(r"[0-9a-f]{64}",digest):
+        raise RuntimeError("signed manifest size or digest invalid")
+    if asset.get("url")!=DOWNLOAD+"/v"+target+"/"+ASSET:
+        raise RuntimeError("signed manifest URL mismatch")
+    return asset
+
+def verify_package(binary,manifest,sig,target):
+    asset=verify_manifest(manifest,sig,target)
+    if asset["size"]!=binary.stat().st_size:raise RuntimeError("signed manifest asset size mismatch")
     h=hashlib.sha256()
     with binary.open("rb") as f:
         if f.read(4)!=b"\x7fELF":raise RuntimeError("not a Linux ELF binary")
         f.seek(0)
         for chunk in iter(lambda:f.read(1024*1024),b""):h.update(chunk)
-    if h.hexdigest()!=asset.get("sha256"):raise RuntimeError("signed manifest digest mismatch")
+    if h.hexdigest()!=asset["sha256"]:raise RuntimeError("signed manifest digest mismatch")
 
 def release(tag=None):
     with tempfile.TemporaryDirectory(prefix=".release-",dir=str(ROOT)) as tmp:
@@ -108,8 +119,21 @@ def check():
     status("checking","正在查询官方正式版本",current=current)
     result=release()
     available=version(result["latest"])>version(current)
+    # Asset presence is not a verified signature: validate the pinned manifest during check.
+    verified=False
+    if result["signed"] and available:
+        try:
+            target=result["latest"]
+            with tempfile.TemporaryDirectory(prefix=".check-signature-",dir=str(ROOT)) as tmp:
+                manifest=pathlib.Path(tmp)/"latest.json";sig=pathlib.Path(tmp)/"latest.json.sig"
+                fetch(DOWNLOAD+"/v"+target+"/latest.json",manifest,1024*1024)
+                fetch(DOWNLOAD+"/v"+target+"/latest.json.sig",sig,2048)
+                verify_manifest(manifest,sig,target)
+                verified=True
+        except Exception:verified=False
+    result["signed"]=verified
     status("available" if available else "up_to_date",
-           ("存在新版本" if result["signed"] else "存在新版本；签名或本机可信公钥未配置，不允许自动执行") if available else "当前没有更新的正式版本",
+           ("存在签名已验证的新版本" if verified else "存在新版本；尚未通过本机可信公钥签名验证，不允许自动执行") if available else "当前没有更新的正式版本",
            current=current,**result)
 
 def consume(kind):
@@ -141,17 +165,52 @@ def assert_default_install():
         raise RuntimeError("SQLite path must be inside data directory")
     for parent,dirs,files in os.walk(DATA,followlinks=False):
         for name in dirs+files:
-            if pathlib.Path(parent,name).is_symlink():raise RuntimeError("symlinks in data directory require manual backup plan")
+            entry=pathlib.Path(parent,name)
+            mode=entry.lstat().st_mode
+            if not(stat.S_ISREG(mode) or stat.S_ISDIR(mode)):raise RuntimeError("non-regular data requires manual backup plan")
 
 def wait_healthy(expected,initialized):
     for _ in range(30):
         try:
             run(["systemctl","is-active","--quiet","uulink"],timeout=5)
-            if health().get("version")==expected and health("/api/setup/status").get("initialized")==initialized:
+            setup=health("/api/setup/status")
+            if health().get("version")==expected and setup.get("initialized")==initialized and setup.get("db_mode")=="sqlite":
                 return True
         except Exception:pass
         time.sleep(1)
     return False
+
+def hash_stream(stream):
+    h=hashlib.sha256()
+    for part in iter(lambda:stream.read(1024*1024),b""):h.update(part)
+    return h.hexdigest()
+
+def verify_archive(archive):
+    """Read the complete backup, reject unsafe entries and compare actual bytes."""
+    expected={}
+    for parent,dirs,files in os.walk(DATA,followlinks=False):
+        for name in dirs+files:
+            path=pathlib.Path(parent,name)
+            st=path.lstat()
+            if stat.S_ISDIR(st.st_mode):continue
+            if not stat.S_ISREG(st.st_mode):raise RuntimeError("backup data has unsafe entry")
+            with path.open("rb") as stream:
+                expected[path.relative_to(INSTALL).as_posix()]=(st.st_size,hash_stream(stream))
+    seen=set()
+    with tarfile.open(archive,"r|gz") as tar:
+        for item in tar:
+            path=pathlib.PurePosixPath(item.name)
+            if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0]!="data":raise RuntimeError("unsafe backup path")
+            normalized=path.as_posix()
+            if normalized in seen:raise RuntimeError("duplicate backup entry")
+            seen.add(normalized)
+            if item.isdir():continue
+            if not item.isreg() or normalized not in expected:raise RuntimeError("unsafe or unexpected backup file")
+            stream=tar.extractfile(item)
+            if stream is None:raise RuntimeError("backup file missing")
+            with stream:
+                if expected.pop(normalized)!=(item.size,hash_stream(stream)):raise RuntimeError("backup data differs from stopped service")
+    if expected:raise RuntimeError("backup is missing files")
 
 def replace_binary(source):
     # Fixed path in root-owned install directory; the web account cannot modify it.
@@ -180,10 +239,11 @@ def apply_binary(binary,target):
     replaced=False
     try:
         run(["systemctl","stop","uulink"],60)
-        # Service is stopped: SQLite DB, WAL/SHM and config are backed up as one directory.
+        # Validate layout again while the service is stopped, then compare the full archive.
+        assert_default_install()
         shutil.copy2(BINARY,backup/"uulink-server")
         run(["tar","--numeric-owner","-C",str(INSTALL),"-czf",str(backup/"data.tar.gz"),"data"],120)
-        run(["tar","-tzf",str(backup/"data.tar.gz")],30)
+        verify_archive(backup/"data.tar.gz")
         os.sync()
         replace_binary(binary);replaced=True
         try:run(["restorecon",str(BINARY)],10)
