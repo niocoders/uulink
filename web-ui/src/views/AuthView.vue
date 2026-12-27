@@ -9,15 +9,23 @@
           <div class="am-logo">
             <svg
               viewBox="0 0 24 24"
-              width="22"
-              height="22"
+              width="21"
+              height="21"
               fill="none"
               stroke="#fff"
-              stroke-width="2.4"
+              stroke-width="2.2"
               stroke-linecap="round"
+              stroke-linejoin="round"
             >
-              <path d="M5 7v5a4 4 0 0 0 8 0V7" />
-              <path d="M13 7v5a4 4 0 0 0 6 3.46V7" />
+              <rect
+                x="2.5"
+                y="4"
+                width="19"
+                height="13"
+                rx="2.5"
+              />
+              <path d="M8 20.5h8M12 17v3.5" />
+              <path d="M9.5 10.5l2 2 3.5-4" />
             </svg>
           </div>
           <div>

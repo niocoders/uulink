@@ -1,4 +1,4 @@
-# UULink — 超轻量 Rust + Tauri v2 类 UU 远程控制软件（含 Web 网页直控 + Windows MSTSC 穿透）
+# UULink — 超轻量 Rust + Tauri v2 远程控制软件（含 Web 网页直控 + Windows MSTSC 穿透）
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 [![Build & Release](https://github.com/niocoders/uulink/actions/workflows/build-release.yml/badge.svg)](https://github.com/niocoders/uulink/actions/workflows/build-release.yml)
@@ -10,14 +10,14 @@
 
 ---
 
-## 核心功能矩阵（对标网易 UU 远程 + 微软原生 RDP）
+## 核心功能矩阵
 
 | 功能 | 支持情况 | 说明 |
 | :--- | :---: | :--- |
 | **服务端网页初始化向导** | ✅ | 首次启动打开 `http://IP:9527`，支持 **⚡ 一键自动安装（SQLite 零依赖）** 或 **⚙️ 自定义配置（外部 MySQL/Postgres 连通性检测、STUN/TURN、注册策略）** |
 | **网页在线直控所有设备** | ✅ | 无需安装客户端，浏览器登录即可实时操控远程桌面（Canvas 高速帧渲染 + 鼠标/键盘/滚轮/组合键） |
 | **Windows MSTSC (RDP) 穿透** | ✅ | 服务端动态开辟加密隧道，网页一键下载 `.rdp` 文件双击直连，Windows 桌面端一键直拉 `mstsc.exe`，客户端自带一键开启本机 3389 远程桌面 |
-| **UU 远程风格悬浮 HUD** | ✅ | 顶部毛玻璃控制条实时显示延迟(ms)/FPS/分辨率，支持办公真彩 4:4:4 / 4K 超清 / 144Hz 极速 / 弱网省流切换 |
+| **悬浮磨砂 HUD 控制栏** | ✅ | 顶部毛玻璃控制条实时显示延迟(ms)/FPS/分辨率，支持办公真彩 4:4:4 / 4K 超清 / 144Hz 极速 / 弱网省流切换 |
 | **多屏枚举与一键切屏** | ✅ | Rust 原生枚举所有物理/虚拟显示器，控制端一键切换 |
 | **隐私屏（黑屏防窥）** | ✅ | 远程一键开启被控端全屏防窥遮罩，断开连接自动恢复 |
 | **跨端文件传输 + 剪贴板** | ✅ | 远程目录浏览、文件上传下载、双向剪贴板同步 |
@@ -63,7 +63,7 @@ docker compose up -d
 ```text
 uulink/
 ├── server/          # Rust 单体服务端 (axum + rusqlite bundled + rust-embed + MSTSC TCP 隧道)
-├── web-ui/          # 极简 Vue 3 + TS 商用前端（安装向导 + UU 主控台 + 全屏 HUD + 管理台，同时供 Web 与 Tauri 复用）
+├── web-ui/          # 极简 Vue 3 + TS 商用前端（安装向导 + 远程主控台 + 全屏 HUD + 管理台，同时供 Web 与 Tauri 复用）
 ├── client/          # Rust + Tauri v2 原生客户端（xcap 多屏采集 + enigo 键鼠 + RDP 桥接 + 隐私屏 + 文件 + 剪贴板 + 系统托盘）
 ├── install-server.sh
 ├── Dockerfile & docker-compose.yml

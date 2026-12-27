@@ -3,7 +3,7 @@
     ref="rootRef"
     class="session-root"
   >
-    <!-- UU 远程同款顶部居中半透明磨砂胶囊控制栏 -->
+    <!-- 顶部居中半透明磨砂胶囊控制栏 -->
     <div class="hud-wrap">
       <div
         v-if="hudCollapsed"

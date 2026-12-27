@@ -17,7 +17,7 @@
       </button>
     </div>
 
-    <!-- 核心双卡片区（1:1 对标 UU 远程 / ToDesk 主界面） -->
+    <!-- 核心双卡片区：左侧本机信息，右侧发起远程连接 -->
     <div class="dual-cards">
       <!-- 左卡：此设备 -->
       <section class="card local-card">

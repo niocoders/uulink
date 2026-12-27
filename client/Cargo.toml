@@ -2,7 +2,7 @@
 name = "uulink-client"
 version = "0.3.0"
 edition = "2021"
-description = "Ultra-lightweight Rust + Tauri v2 remote desktop client (UU Remote style + Windows MSTSC bridge)"
+description = "Ultra-lightweight Rust + Tauri v2 remote desktop client (Web streaming + Windows MSTSC bridge)"
 license = "MIT"
 
 [lib]

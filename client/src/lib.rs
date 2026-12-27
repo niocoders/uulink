@@ -295,7 +295,7 @@ fn window_toggle_maximize(app: AppHandle) {
 
 #[tauri::command]
 fn window_close(app: AppHandle) {
-    // 点击关闭默认隐藏到系统托盘，保持后台被控在线（类 UU 远程 / ToDesk）
+    // 点击关闭默认隐藏到系统托盘，保持后台被控在线
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }

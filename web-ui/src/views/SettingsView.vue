@@ -1,6 +1,6 @@
 <template>
   <div class="settings-layout">
-    <!-- 左侧二级导航（仿 UU 远程设置页结构） -->
+    <!-- 左侧二级导航 -->
     <aside class="sub-nav">
       <div class="sub-title">设置</div>
       <button
