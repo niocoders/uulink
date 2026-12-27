@@ -1,332 +1,272 @@
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use sqlx::{any::{install_default_drivers, AnyPoolOptions, AnyRow}, Any, AnyPool, Row, Transaction};
+use std::{fs, path::{Path, PathBuf}, time::Duration};
+use url::Url;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserRecord {
-    pub id: i64,
-    pub username: String,
-    pub role: String,
-    pub created_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct UserAuthRecord {
-    pub id: i64,
-    pub username: String,
-    pub password_hash: String,
-    pub role: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserRecord { pub id:i64,pub username:String,pub role:String,pub created_at:String }
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserAuthRecord { pub id:i64,pub username:String,pub password_hash:String,pub role:String }
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceRecord {
-    pub device_id: String,
-    pub owner_id: Option<i64>,
-    pub name: String,
-    pub remark: String,
-    pub os: String,
-    pub access_password: String,
-    pub monitors_json: String,
-    pub last_ip: String,
-    pub last_seen: String,
+    pub device_id:String,pub owner_id:Option<i64>,pub name:String,pub remark:String,pub os:String,
+    pub access_password:String,pub monitors_json:String,pub last_ip:String,pub last_seen:String,
 }
 
+// Do not derive Debug for database credentials or unredacted snapshots.
 #[derive(Clone)]
-pub struct Database {
-    conn: Arc<Mutex<Connection>>,
+pub struct Database { pool:AnyPool, kind:DbKind }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DbKind {Sqlite,Postgres,MySql}
+impl DbKind {
+    pub fn as_str(self)->&'static str{match self{Self::Sqlite=>"sqlite",Self::Postgres=>"postgres",Self::MySql=>"mysql"}}
+    fn from_scheme(s:&str)->Option<Self>{match s{"sqlite"=>Some(Self::Sqlite),"postgres"|"postgresql"=>Some(Self::Postgres),"mysql"=>Some(Self::MySql),_=>None}}
+}
+// Snapshots are used only in-process during a maintenance migration; never serialize them to HTTP.
+#[derive(PartialEq,Eq)]
+struct Snapshot { users:Vec<(UserRecord,String)>, devices:Vec<DeviceRecord> }
+#[derive(Debug,Clone,Serialize,PartialEq,Eq)]
+pub struct MigrationReport {pub source:String,pub target:String,pub users:usize,pub devices:usize,pub verified:bool}
+fn failure(msg:&'static str)->impl FnOnce(sqlx::Error)->String{move |_|msg.to_owned()}
+
+fn sqlite_url(path:&str)->Result<String,String>{
+    if path==":memory:"{return Ok("sqlite::memory:".into())}
+    let p=Path::new(path);
+    if let Some(parent)=p.parent().filter(|p|!p.as_os_str().is_empty()){
+        fs::create_dir_all(parent).map_err(|_|"创建 SQLite 目录失败".to_string())?;
+    }
+    let absolute=if p.is_absolute(){p.to_path_buf()}else{std::env::current_dir().map_err(|_|"无法确定数据库目录".to_string())?.join(p)};
+    let url=Url::from_file_path(&absolute).map_err(|_|"SQLite 路径无效".to_string())?;
+    Ok(format!("sqlite://{}?mode=rwc",url.path()))
+}
+/// External DSNs are read from a locally provisioned private profile, not from web requests.
+pub fn profile_name_valid(name:&str)->bool {
+    !name.is_empty()&&name.len()<=48&&name.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
+}
+pub fn profiles_dir()->PathBuf {
+    std::env::var_os("UULINK_DB_PROFILE_DIR").map(PathBuf::from).unwrap_or_else(||PathBuf::from("data/db-profiles"))
+}
+pub fn available_profiles()->Vec<(String,String)>{
+    let mut out=Vec::new();
+    if let Ok(entries)=fs::read_dir(profiles_dir()){
+        for e in entries.flatten().take(200){
+            let p=e.path();
+            if p.extension().and_then(|v|v.to_str())!=Some("dsn"){continue}
+            if let Some(name)=p.file_stem().and_then(|v|v.to_str()){
+                if let Ok((kind,_dsn))=read_profile(name){out.push((name.to_owned(),kind.as_str().to_owned()))}
+            }
+        }
+    }out.sort();out
+}
+pub fn read_profile(name:&str)->Result<(DbKind,String),String>{
+    if !profile_name_valid(name){return Err("数据库配置名称无效".into())}
+    let p=profiles_dir().join(format!("{name}.dsn"));
+    let meta=fs::symlink_metadata(&p).map_err(|_|"本机数据库配置文件不存在".to_string())?;
+    if !meta.is_file()||meta.len()>4096{return Err("数据库配置文件必须是普通私有文件".into())}
+    #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;if meta.permissions().mode()&0o077!=0{return Err("数据库配置必须为仅属主可读写（0600）".into())}}
+    let dsn=fs::read_to_string(p).map_err(|_|"读取数据库配置失败".to_string())?.trim().to_owned();
+    let url=Url::parse(&dsn).map_err(|_|"数据库配置格式错误".to_string())?;
+    let kind=DbKind::from_scheme(url.scheme()).filter(|k|*k!=DbKind::Sqlite).ok_or_else(||"仅支持 PostgreSQL 或 MySQL 配置文件".to_string())?;
+    let h=url.host_str().ok_or_else(||"数据库主机缺失".to_string())?;
+    if url.path().trim_matches('/').is_empty(){return Err("必须指定独立的目标数据库".into())}
+    let local=matches!(h,"localhost"|"127.0.0.1"|"[::1]"|"::1");
+    if !local {
+        let key=if kind==DbKind::Postgres{"sslmode"}else{"ssl-mode"};
+        let vals:Vec<_>=url.query_pairs().filter(|(k,_)|k==key).map(|(_,v)|v.into_owned()).collect();
+        let secure=vals.len()==1 && if kind==DbKind::Postgres {vals[0]=="verify-full"} else {vals[0].eq_ignore_ascii_case("VERIFY_IDENTITY")};
+        if !secure {return Err("远程数据库必须配置可验证服务器身份的 TLS".into())}
+    }
+    Ok((kind,dsn))
 }
 
 impl Database {
-    pub fn open(path: &str) -> Result<Self, String> {
-        if path != ":memory:" {
-            if let Some(parent) = Path::new(path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| format!("创建数据库目录失败: {e}"))?;
-                }
-            }
-        }
-        let conn = Connection::open(path).map_err(|e| format!("打开 SQLite 失败: {e}"))?;
-        conn.execute_batch(
-            "
-            PRAGMA journal_mode = WAL;
-            PRAGMA synchronous = NORMAL;
-            CREATE TABLE IF NOT EXISTS users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT NOT NULL UNIQUE,
-                password_hash TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'user',
-                created_at TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS devices (
-                device_id TEXT PRIMARY KEY,
-                owner_id INTEGER,
-                name TEXT NOT NULL,
-                remark TEXT NOT NULL DEFAULT '',
-                os TEXT NOT NULL DEFAULT 'Windows',
-                access_password TEXT NOT NULL DEFAULT '',
-                monitors_json TEXT NOT NULL DEFAULT '[]',
-                last_ip TEXT NOT NULL DEFAULT '',
-                last_seen TEXT NOT NULL
-            );
-            ",
-        )
-        .map_err(|e| format!("初始化数据库表结构失败: {e}"))?;
-
-        Ok(Self {
-            conn: Arc::new(Mutex::new(conn)),
-        })
+    pub async fn open(path:&str)->Result<Self,String>{
+        Self::connect(DbKind::Sqlite,&sqlite_url(path)?).await
     }
-
-    pub fn create_user(
-        &self,
-        username: &str,
-        password_hash: &str,
-        role: &str,
-    ) -> Result<UserRecord, String> {
-        let now = Utc::now().to_rfc3339();
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute(
-            "INSERT INTO users (username, password_hash, role, created_at) VALUES (?1, ?2, ?3, ?4)",
-            params![username, password_hash, role, now],
-        )
-        .map_err(|e| {
-            if e.to_string().contains("UNIQUE") {
-                "用户名已存在".to_string()
-            } else {
-                format!("创建用户失败: {e}")
-            }
-        })?;
-        let id = conn.last_insert_rowid();
-        Ok(UserRecord {
-            id,
-            username: username.to_string(),
-            role: role.to_string(),
-            created_at: now,
-        })
+    pub async fn profile(name:&str)->Result<Self,String>{
+        let (kind,dsn)=read_profile(name)?;Self::connect(kind,&dsn).await
     }
-
-    pub fn find_user_by_username(&self, username: &str) -> Result<Option<UserAuthRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.query_row(
-            "SELECT id, username, password_hash, role FROM users WHERE username = ?1",
-            params![username],
-            |row| {
-                Ok(UserAuthRecord {
-                    id: row.get(0)?,
-                    username: row.get(1)?,
-                    password_hash: row.get(2)?,
-                    role: row.get(3)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| format!("查询用户失败: {e}"))
+    pub async fn connect(kind:DbKind,dsn:&str)->Result<Self,String>{
+        install_default_drivers();
+        let pool=AnyPoolOptions::new().max_connections(if kind==DbKind::Sqlite{1}else{8})
+            .acquire_timeout(Duration::from_secs(8)).connect(dsn).await.map_err(failure("连接数据库失败，请检查本地配置、网络及 TLS"))?;
+        let db=Self{pool,kind};db.ensure_schema().await?;Ok(db)
     }
-
-    pub fn update_user_password_hash(&self, user_id: i64, old_hash: &str, new_hash: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute("UPDATE users SET password_hash = ?1 WHERE id = ?2 AND password_hash = ?3", params![new_hash, user_id, old_hash])
-            .map_err(|e| format!("更新账户密码哈希失败: {e}"))?;
+    pub fn kind(&self)->DbKind{self.kind}
+    pub async fn verified_sqlite_backup(&self,path:&Path)->Result<(),String>{
+        if self.kind!=DbKind::Sqlite||path.exists(){return Err("SQLite 备份目标必须是尚未存在的新文件".into())}
+        let name=path.to_str().ok_or_else(||"备份路径无效".to_string())?;
+        sqlx::query("VACUUM INTO ?").bind(name).execute(&self.pool).await.map_err(failure("SQLite 一致性备份失败"))?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(path,fs::Permissions::from_mode(0o600)).map_err(|_|"备份权限设置失败".to_string())?;}
+        let backup=Database::open(name).await?;
+        if backup.snapshot().await?!=self.snapshot().await?{return Err("SQLite 备份数据校验失败，未切换".into())}
         Ok(())
     }
-
-    pub fn list_users(&self) -> Result<Vec<UserRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let mut stmt = conn
-            .prepare("SELECT id, username, role, created_at FROM users ORDER BY id ASC")
-            .map_err(|e| format!("准备查询失败: {e}"))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(UserRecord {
-                    id: row.get(0)?,
-                    username: row.get(1)?,
-                    role: row.get(2)?,
-                    created_at: row.get(3)?,
-                })
-            })
-            .map_err(|e| format!("读取用户列表失败: {e}"))?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item.map_err(|e| format!("解析用户行失败: {e}"))?);
-        }
-        Ok(out)
+    fn sql(&self,template:&str)->String {
+        if self.kind!=DbKind::Postgres{return template.to_string()}
+        let mut n=0usize;let mut s=String::with_capacity(template.len()+16);
+        // Only static application-owned query templates are accepted here.
+        for ch in template.chars(){if ch=='?' {n+=1;s.push('$');s.push_str(&n.to_string());}else{s.push(ch)}}s
     }
-
-    pub fn upsert_device(&self, dev: &DeviceRecord) -> Result<(), String> {
-        if dev.owner_id.is_none() {
-            return Err("设备必须通过已登录账号登记".to_string());
+    async fn ensure_schema(&self)->Result<(),String>{
+        let (u,d)=match self.kind{
+            DbKind::Sqlite=>(
+                "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE,password_hash TEXT NOT NULL,role TEXT NOT NULL DEFAULT 'user',created_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS devices(device_id TEXT PRIMARY KEY,owner_id INTEGER,name TEXT NOT NULL,remark TEXT NOT NULL DEFAULT '',os TEXT NOT NULL DEFAULT 'Windows',access_password TEXT NOT NULL DEFAULT '',monitors_json TEXT NOT NULL DEFAULT '[]',last_ip TEXT NOT NULL DEFAULT '',last_seen TEXT NOT NULL)"),
+            DbKind::Postgres=>(
+                "CREATE TABLE IF NOT EXISTS users(id BIGSERIAL PRIMARY KEY,username VARCHAR(191) UNIQUE NOT NULL,password_hash TEXT NOT NULL,role VARCHAR(32) NOT NULL,created_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS devices(device_id VARCHAR(191) PRIMARY KEY,owner_id BIGINT,name TEXT NOT NULL,remark TEXT NOT NULL,os TEXT NOT NULL,access_password TEXT NOT NULL,monitors_json TEXT NOT NULL,last_ip TEXT NOT NULL,last_seen TEXT NOT NULL)"),
+            DbKind::MySql=>(
+                "CREATE TABLE IF NOT EXISTS users(id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,username VARCHAR(191) COLLATE utf8mb4_bin UNIQUE NOT NULL,password_hash TEXT NOT NULL,role VARCHAR(32) NOT NULL,created_at TEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+                "CREATE TABLE IF NOT EXISTS devices(device_id VARCHAR(191) COLLATE utf8mb4_bin PRIMARY KEY,owner_id BIGINT NULL,name TEXT NOT NULL,remark TEXT NOT NULL,os TEXT NOT NULL,access_password TEXT NOT NULL,monitors_json LONGTEXT NOT NULL,last_ip TEXT NOT NULL,last_seen TEXT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"),
+        };
+        if self.kind==DbKind::Sqlite{
+            sqlx::query("PRAGMA journal_mode=WAL").execute(&self.pool).await.map_err(failure("SQLite WAL 配置失败"))?;
+            sqlx::query("PRAGMA synchronous=NORMAL").execute(&self.pool).await.map_err(failure("SQLite 同步配置失败"))?;
         }
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let changed = conn.execute(
-            "
-            INSERT INTO devices (device_id, owner_id, name, remark, os, access_password, monitors_json, last_ip, last_seen)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            ON CONFLICT(device_id) DO UPDATE SET
-                owner_id = COALESCE(excluded.owner_id, devices.owner_id),
-                name = excluded.name,
-                os = excluded.os,
-                access_password = '',
-                monitors_json = excluded.monitors_json,
-                last_ip = excluded.last_ip,
-                last_seen = excluded.last_seen
-            WHERE devices.owner_id = excluded.owner_id
-            ",
-            params![
-                dev.device_id,
-                dev.owner_id,
-                dev.name,
-                dev.remark,
-                dev.os,
-                "",
-                dev.monitors_json,
-                dev.last_ip,
-                dev.last_seen
-            ],
-        )
-        .map_err(|e| format!("保存设备失败: {e}"))?;
-        if changed != 1 { return Err("设备已归属其他账号或需要重新登记".to_string()); }
+        sqlx::query(u).execute(&self.pool).await.map_err(failure("用户表初始化失败"))?;
+        sqlx::query(d).execute(&self.pool).await.map_err(failure("设备表初始化失败"))?;
         Ok(())
     }
-
-    pub fn get_device(&self, device_id: &str) -> Result<Option<DeviceRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.query_row(
-            "SELECT device_id, owner_id, name, remark, os, access_password, monitors_json, last_ip, last_seen FROM devices WHERE device_id = ?1",
-            params![device_id],
-            |row| {
-                Ok(DeviceRecord {
-                    device_id: row.get(0)?,
-                    owner_id: row.get(1)?,
-                    name: row.get(2)?,
-                    remark: row.get(3)?,
-                    os: row.get(4)?,
-                    access_password: row.get(5)?,
-                    monitors_json: row.get(6)?,
-                    last_ip: row.get(7)?,
-                    last_seen: row.get(8)?,
-                })
-            },
-        )
-        .optional()
-        .map_err(|e| format!("查询设备失败: {e}"))
+    pub async fn create_user(&self,username:&str,password_hash:&str,role:&str)->Result<UserRecord,String>{
+        if username.chars().count()>191{return Err("用户名太长".into())}
+        let now=Utc::now().to_rfc3339();let mut tx=self.pool.begin().await.map_err(failure("创建账户事务失败"))?;
+        let insert=self.sql("INSERT INTO users(username,password_hash,role,created_at) VALUES (?,?,?,?)");
+        sqlx::query(&insert).bind(username).bind(password_hash).bind(role).bind(&now).execute(&mut *tx).await.map_err(failure("用户名已存在或账户创建失败"))?;
+        let select=self.sql("SELECT id,username,role,created_at FROM users WHERE username=?");
+        let row=sqlx::query(&select).bind(username).fetch_one(&mut *tx).await.map_err(failure("读取新账户失败"))?;
+        let rec=user_row(row).map_err(failure("账户数据格式不兼容"))?;
+        tx.commit().await.map_err(failure("保存账户失败"))?;Ok(rec)
     }
-
-    pub fn list_devices(&self, owner_filter: Option<i64>) -> Result<Vec<DeviceRecord>, String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        let mut out = Vec::new();
-        if let Some(uid) = owner_filter {
-            let mut stmt = conn
-                .prepare("SELECT device_id, owner_id, name, remark, os, access_password, monitors_json, last_ip, last_seen FROM devices WHERE owner_id = ?1 ORDER BY last_seen DESC")
-                .map_err(|e| format!("查询设备失败: {e}"))?;
-            let rows = stmt
-                .query_map(params![uid], Self::map_device_row)
-                .map_err(|e| format!("读取设备失败: {e}"))?;
-            for r in rows {
-                out.push(r.map_err(|e| format!("解析设备失败: {e}"))?);
-            }
-        } else {
-            let mut stmt = conn
-                .prepare("SELECT device_id, owner_id, name, remark, os, access_password, monitors_json, last_ip, last_seen FROM devices ORDER BY last_seen DESC")
-                .map_err(|e| format!("查询设备失败: {e}"))?;
-            let rows = stmt
-                .query_map([], Self::map_device_row)
-                .map_err(|e| format!("读取设备失败: {e}"))?;
-            for r in rows {
-                out.push(r.map_err(|e| format!("解析设备失败: {e}"))?);
-            }
-        }
-        Ok(out)
+    pub async fn find_user_by_username(&self,username:&str)->Result<Option<UserAuthRecord>,String>{
+        let q=self.sql("SELECT id,username,password_hash,role FROM users WHERE username=?");
+        let row=sqlx::query(&q).bind(username).fetch_optional(&self.pool).await.map_err(failure("查询账户失败"))?;
+        row.map(|r|Ok(UserAuthRecord{id:r.try_get("id")?,username:r.try_get("username")?,password_hash:r.try_get("password_hash")?,role:r.try_get("role")?})).transpose().map_err(failure("账户数据格式不兼容"))
     }
-
-    pub fn update_device_meta(
-        &self,
-        device_id: &str,
-        remark: Option<&str>,
-        access_password: Option<&str>,
-        owner_id: Option<i64>,
-    ) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        if let Some(r) = remark {
-            conn.execute(
-                "UPDATE devices SET remark = ?1 WHERE device_id = ?2",
-                params![r, device_id],
-            )
-            .map_err(|e| format!("更新备注失败: {e}"))?;
-        }
-        if let Some(pwd) = access_password {
-            conn.execute(
-                "UPDATE devices SET access_password = ?1 WHERE device_id = ?2",
-                params![pwd, device_id],
-            )
-            .map_err(|e| format!("更新密码失败: {e}"))?;
-        }
-        if let Some(uid) = owner_id {
-            conn.execute(
-                "UPDATE devices SET owner_id = ?1 WHERE device_id = ?2",
-                params![uid, device_id],
-            )
-            .map_err(|e| format!("绑定账号失败: {e}"))?;
-        }
-        Ok(())
+    pub async fn update_user_password_hash(&self,id:i64,old:&str,new:&str)->Result<(),String>{
+        let q=self.sql("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?");
+        sqlx::query(&q).bind(new).bind(id).bind(old).execute(&self.pool).await.map_err(failure("更新账户安全哈希失败"))?;Ok(())
     }
-
-    pub fn delete_device(&self, device_id: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|_| "数据库锁异常".to_string())?;
-        conn.execute("DELETE FROM devices WHERE device_id = ?1", params![device_id])
-            .map_err(|e| format!("删除设备失败: {e}"))?;
-        Ok(())
+    pub async fn list_users(&self)->Result<Vec<UserRecord>,String>{
+        sqlx::query("SELECT id,username,role,created_at FROM users ORDER BY id ASC").fetch_all(&self.pool).await.map_err(failure("读取用户列表失败"))?.into_iter().map(user_row).collect::<Result<_,_>>().map_err(failure("用户数据格式不兼容"))
     }
-
-    fn map_device_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceRecord> {
-        Ok(DeviceRecord {
-            device_id: row.get(0)?,
-            owner_id: row.get(1)?,
-            name: row.get(2)?,
-            remark: row.get(3)?,
-            os: row.get(4)?,
-            access_password: row.get(5)?,
-            monitors_json: row.get(6)?,
-            last_ip: row.get(7)?,
-            last_seen: row.get(8)?,
-        })
+    pub async fn upsert_device(&self,dev:&DeviceRecord)->Result<(),String>{
+        let owner=dev.owner_id.ok_or_else(||"设备必须通过已登录账号登记".to_string())?;
+        if dev.device_id.is_empty()||dev.device_id.chars().count()>191{return Err("设备代码无效".into())}
+        let mut tx=self.pool.begin().await.map_err(failure("设备登记事务失败"))?;
+        let q=self.sql(if self.kind==DbKind::Sqlite{"SELECT owner_id FROM devices WHERE device_id=?"}else{"SELECT owner_id FROM devices WHERE device_id=? FOR UPDATE"});
+        let found=sqlx::query(&q).bind(&dev.device_id).fetch_optional(&mut *tx).await.map_err(failure("查询设备登记失败"))?;
+        if let Some(row)=found{
+            let existing:Option<i64>=row.try_get("owner_id").map_err(failure("设备归属数据格式不兼容"))?;
+            if existing!=Some(owner){return Err("设备已归属其他账号或需要重新登记".into())}
+            let q=self.sql("UPDATE devices SET name=?,os=?,access_password='',monitors_json=?,last_ip=?,last_seen=? WHERE device_id=? AND owner_id=?");
+            sqlx::query(&q).bind(&dev.name).bind(&dev.os).bind(&dev.monitors_json).bind(&dev.last_ip).bind(&dev.last_seen).bind(&dev.device_id).bind(owner).execute(&mut *tx).await.map_err(failure("更新设备登记失败"))?;
+        }else{
+            let q=self.sql("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES (?,?,?,?,?,'',?,?,?)");
+            sqlx::query(&q).bind(&dev.device_id).bind(owner).bind(&dev.name).bind(&dev.remark).bind(&dev.os).bind(&dev.monitors_json).bind(&dev.last_ip).bind(&dev.last_seen).execute(&mut *tx).await.map_err(failure("设备已归属其他账号或登记失败"))?;
+        }
+        tx.commit().await.map_err(failure("保存设备登记失败"))?;Ok(())
+    }
+    pub async fn get_device(&self,id:&str)->Result<Option<DeviceRecord>,String>{
+        let q=self.sql(&format!("{DEVICE_COLUMNS} WHERE device_id=?"));
+        sqlx::query(&q).bind(id).fetch_optional(&self.pool).await.map_err(failure("查询设备失败"))?.map(device_row).transpose().map_err(failure("设备数据格式不兼容"))
+    }
+    pub async fn list_devices(&self,owner:Option<i64>)->Result<Vec<DeviceRecord>,String>{
+        let rows=if let Some(uid)=owner{
+            let q=self.sql(&format!("{DEVICE_COLUMNS} WHERE owner_id=? ORDER BY last_seen DESC"));
+            sqlx::query(&q).bind(uid).fetch_all(&self.pool).await
+        }else{sqlx::query(&format!("{DEVICE_COLUMNS} ORDER BY last_seen DESC")).fetch_all(&self.pool).await}.map_err(failure("读取设备列表失败"))?;
+        rows.into_iter().map(device_row).collect::<Result<_,_>>().map_err(failure("设备数据格式不兼容"))
+    }
+    pub async fn update_device_meta(&self,id:&str,remark:Option<&str>,_password:Option<&str>,_owner:Option<i64>)->Result<(),String>{
+        if let Some(r)=remark{
+            let q=self.sql("UPDATE devices SET remark=? WHERE device_id=?");
+            sqlx::query(&q).bind(r).bind(id).execute(&self.pool).await.map_err(failure("更新备注失败"))?;
+        }Ok(())
+    }
+    pub async fn delete_device(&self,id:&str)->Result<(),String>{
+        let q=self.sql("DELETE FROM devices WHERE device_id=?");
+        sqlx::query(&q).bind(id).execute(&self.pool).await.map_err(failure("删除设备失败"))?;Ok(())
+    }
+    async fn snapshot(&self)->Result<Snapshot,String>{
+        let mut tx=self.pool.begin().await.map_err(failure("读取数据快照失败"))?;
+        let snap=snapshot_tx(&mut tx).await?;
+        tx.commit().await.map_err(failure("完成数据快照失败"))?;Ok(snap)
+    }
+    /// Maintenance-only. Destination may contain schema but no user or device data.
+    pub async fn migration_plan(&self,target:&Database)->Result<MigrationReport,String>{
+        let src=self.snapshot().await?;let dst=target.snapshot().await?;
+        if !dst.users.is_empty()||!dst.devices.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
+        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),verified:false})
+    }
+    pub async fn migrate_to(&self,target:&Database)->Result<MigrationReport,String>{
+        let src=self.snapshot().await?;
+        let mut tx=target.pool.begin().await.map_err(failure("目标事务启动失败"))?;
+        let dst=snapshot_tx(&mut tx).await?;
+        if !dst.users.is_empty()||!dst.devices.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
+        let uq=target.sql("INSERT INTO users(id,username,password_hash,role,created_at) VALUES (?,?,?,?,?)");
+        for (u,hash) in &src.users{sqlx::query(&uq).bind(u.id).bind(&u.username).bind(hash).bind(&u.role).bind(&u.created_at).execute(&mut *tx).await.map_err(failure("目标用户数据迁移失败，事务未提交"))?;}
+        let dq=target.sql("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES (?,?,?,?,?,?,?,?,?)");
+        for d in &src.devices{sqlx::query(&dq).bind(&d.device_id).bind(d.owner_id).bind(&d.name).bind(&d.remark).bind(&d.os).bind(&d.access_password).bind(&d.monitors_json).bind(&d.last_ip).bind(&d.last_seen).execute(&mut *tx).await.map_err(failure("目标设备数据迁移失败，事务未提交"))?;}
+        let readback=snapshot_tx(&mut tx).await?;
+        if readback!=src{return Err("迁移逐项一致性校验失败，事务未提交".into())}
+        if target.kind==DbKind::Postgres&&!src.users.is_empty(){
+            sqlx::query("SELECT setval(pg_get_serial_sequence('users','id'), MAX(id), true) FROM users").execute(&mut *tx).await.map_err(failure("目标用户 ID 序列校正失败"))?;
+        }
+        tx.commit().await.map_err(failure("目标数据提交失败，未切换数据库"))?;
+        if target.snapshot().await?!=src{return Err("目标提交后复核失败，未切换数据库".into())}
+        if self.snapshot().await?!=src{return Err("迁移期间源库发生变化，未切换数据库".into())}
+        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),verified:true})
     }
 }
-
+const DEVICE_COLUMNS:&str="SELECT device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen FROM devices";
+fn user_row(r:AnyRow)->Result<UserRecord,sqlx::Error>{Ok(UserRecord{id:r.try_get("id")?,username:r.try_get("username")?,role:r.try_get("role")?,created_at:r.try_get("created_at")?})}
+fn device_row(r:AnyRow)->Result<DeviceRecord,sqlx::Error>{Ok(DeviceRecord{device_id:r.try_get("device_id")?,owner_id:r.try_get("owner_id")?,name:r.try_get("name")?,remark:r.try_get("remark")?,os:r.try_get("os")?,access_password:r.try_get("access_password")?,monitors_json:r.try_get("monitors_json")?,last_ip:r.try_get("last_ip")?,last_seen:r.try_get("last_seen")?})}
+async fn snapshot_tx(tx:&mut Transaction<'_,Any>)->Result<Snapshot,String>{
+    let mut users=Vec::new();
+    let rows=sqlx::query("SELECT id,username,password_hash,role,created_at FROM users ORDER BY id").fetch_all(&mut **tx).await.map_err(failure("用户快照读取失败"))?;
+    for row in rows{let hash=row.try_get("password_hash").map_err(failure("账户哈希数据格式错误"))?;users.push((user_row(row).map_err(failure("账户快照格式错误"))?,hash))}
+    let mut devices=sqlx::query(&format!("{DEVICE_COLUMNS} ORDER BY device_id")).fetch_all(&mut **tx).await.map_err(failure("设备快照读取失败"))?.into_iter().map(device_row).collect::<Result<Vec<_>,_>>().map_err(failure("设备快照格式错误"))?;
+    // Compare one deterministic Rust ordering even when database collations differ.
+    devices.sort_by(|a,b|a.device_id.cmp(&b.device_id));users.sort_by_key(|(u,_)|u.id);
+    Ok(Snapshot{users,devices})
+}
 #[cfg(test)]
-mod tests {
+mod tests{
     use super::*;
-
-    #[test]
-    fn sqlite_user_and_device_lifecycle() {
-        let db = Database::open(":memory:").unwrap();
-        let user = db.create_user("admin", "hash123", "admin").unwrap();
-        assert_eq!(user.username, "admin");
-
-        let dev = DeviceRecord {
-            device_id: "88481234".to_string(),
-            owner_id: Some(user.id),
-            name: "OFFICE-PC".to_string(),
-            remark: "公司主力机".to_string(),
-            os: "Windows 11".to_string(),
-            access_password: "secret".to_string(),
-            monitors_json: r#"[{"id":0,"name":"Display 1","width":2560,"height":1440}]"#.to_string(),
-            last_ip: "127.0.0.1".to_string(),
-            last_seen: Utc::now().to_rfc3339(),
-        };
-        db.upsert_device(&dev).unwrap();
-        let list = db.list_devices(Some(user.id)).unwrap();
-        assert_eq!(list.len(), 1);
-        assert_eq!(list[0].remark, "公司主力机");
-        // Existing enrollment cannot be overwritten by a different account.
-        let other = db.create_user("other", "otherhash", "user").unwrap();
-        let mut forged = dev.clone();
-        forged.owner_id = Some(other.id);
-        assert!(db.upsert_device(&forged).is_err());
-        assert_eq!(db.get_device(&dev.device_id).unwrap().unwrap().owner_id, Some(user.id));
-        forged.owner_id = None;
-        assert!(db.upsert_device(&forged).is_err());
+    async fn populate(db:&Database)->(UserRecord,DeviceRecord){
+        let owner=db.create_user("owner","test-hash","admin").await.unwrap();
+        let dev=DeviceRecord{device_id:"test-device".into(),owner_id:Some(owner.id),name:"中文设备".into(),remark:"备注".into(),os:"Windows".into(),access_password:"not persisted".into(),monitors_json:"[]".into(),last_ip:"127.0.0.1".into(),last_seen:Utc::now().to_rfc3339()};
+        db.upsert_device(&dev).await.unwrap();
+        let other=db.create_user("other","hash2","user").await.unwrap();
+        let mut forged=dev.clone();forged.owner_id=Some(other.id);assert!(db.upsert_device(&forged).await.is_err());
+        assert_eq!(db.get_device(&dev.device_id).await.unwrap().unwrap().owner_id,Some(owner.id));
+        assert_eq!(db.list_devices(Some(owner.id)).await.unwrap().len(),1);
+        (owner,dev)
+    }
+    #[tokio::test]async fn sqlite_lifecycle_and_migration(){
+        let src=Database::open(":memory:").await.unwrap();let (owner,dev)=populate(&src).await;
+        sqlx::query("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES ('legacy',NULL,'legacy','','Windows','unused','[]','','2026-01-01')").execute(&src.pool).await.unwrap();
+        let target=Database::open(":memory:").await.unwrap();let plan=src.migration_plan(&target).await.unwrap();assert_eq!((plan.users,plan.devices),(2,2));
+        let report=src.migrate_to(&target).await.unwrap();assert!(report.verified);
+        assert_eq!(target.find_user_by_username("owner").await.unwrap().unwrap().password_hash,"test-hash");
+        assert_eq!(target.get_device(&dev.device_id).await.unwrap().unwrap().owner_id,Some(owner.id));
+        assert_eq!(target.get_device("legacy").await.unwrap().unwrap().owner_id,None);
+        assert!(src.migrate_to(&target).await.is_err());assert_eq!(src.list_users().await.unwrap().len(),2);
+        let next=target.create_user("next","hash","user").await.unwrap();assert!(next.id>2);
+    }
+    #[tokio::test]async fn external_migration_when_test_database_provided(){
+        let require=std::env::var("UULINK_REQUIRE_EXTERNAL_DB_TESTS").as_deref()==Ok("1");
+        for (kind,var) in [(DbKind::Postgres,"UULINK_TEST_POSTGRES_DSN"),(DbKind::MySql,"UULINK_TEST_MYSQL_DSN")]{
+            let Ok(dsn)=std::env::var(var)else{assert!(!require,"external test DSN missing: {var}");continue};
+            let target=Database::connect(kind,&dsn).await.unwrap();
+            let source=Database::open(":memory:").await.unwrap();populate(&source).await;
+            sqlx::query("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES ('legacy',NULL,'legacy','','Windows','unused','[]','','2026-01-01')").execute(&source.pool).await.unwrap();
+            assert!(source.migration_plan(&target).await.is_ok(),"dedicated empty test DB required");
+            assert!(source.migrate_to(&target).await.unwrap().verified);
+            let returned=Database::open(":memory:").await.unwrap();assert!(target.migrate_to(&returned).await.unwrap().verified);
+            assert!(target.create_user("new","test","user").await.unwrap().id>2);
+        }
     }
 }

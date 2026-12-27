@@ -49,7 +49,7 @@ pub async fn create_rdp_tunnel(
     let host_tx = host_ref.tx.clone();
     drop(host_ref);
 
-    let dev_rec = state.require_db().await.ok().and_then(|db| db.get_device(&device_id).ok().flatten());
+    let dev_rec = match state.require_db().await {Ok(db)=>db.get_device(&device_id).await.ok().flatten(),Err(_)=>None};
     let secret = state.config.read().await.jwt_secret.clone();
     let allowed = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))

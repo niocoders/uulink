@@ -8,17 +8,23 @@ use std::{fs::{self, OpenOptions}, io::Write, path::PathBuf};
 
 type ApiError=(StatusCode,Json<Value>);
 fn error(code:StatusCode,msg:&str)->ApiError{(code,Json(json!({"error":msg})))}
-fn root()->PathBuf{
+pub(crate) fn root()->PathBuf{
     std::env::var_os("UULINK_UPDATE_DIR").map(PathBuf::from)
         .unwrap_or_else(||PathBuf::from("/var/lib/uulink-updater"))
 }
-fn enabled()->bool{
+pub(crate) fn enabled()->bool{
     cfg!(target_os="linux") && root().join("enabled").is_file() && root().join("requests").is_dir()
 }
 pub fn pending()->bool{
     if !enabled(){return false}
+    if root().join("requests/db-migrate").exists() || read_db_status().get("state").and_then(Value::as_str).is_some_and(|s|matches!(s,"migrating"|"queued")){return true}
     if root().join("requests/apply").exists(){return true}
     read_worker_status().get("state").and_then(Value::as_str).is_some_and(|s| matches!(s,"applying"|"queued"))
+}
+pub(crate) fn read_db_status()->Value{
+    let path=root().join("db-status.json");
+    if fs::metadata(&path).map(|m|m.len()<=64*1024).unwrap_or(false){if let Ok(s)=fs::read_to_string(path){if let Ok(v)=serde_json::from_str::<Value>(&s){return v}}}
+    json!({"state":"idle","message":"尚未迁移"})
 }
 fn read_worker_status()->Value{
     let path=root().join("status.json");
@@ -27,9 +33,9 @@ fn read_worker_status()->Value{
     }
     json!({"state":"idle","message":"尚未检查版本"})
 }
-fn enqueue(kind:&str,value:&str)->Result<(),ApiError>{
+pub(crate) fn enqueue(kind:&str,value:&str)->Result<(),ApiError>{
     if !enabled(){return Err(error(StatusCode::SERVICE_UNAVAILABLE,"尚未安装可信升级执行器，请先由服务器管理员完成初始配置"))}
-    if !matches!(kind,"check"|"apply"){return Err(error(StatusCode::BAD_REQUEST,"未知升级操作"))}
+    if !matches!(kind,"check"|"apply"|"db-migrate"){return Err(error(StatusCode::BAD_REQUEST,"未知升级操作"))}
     let dir=root().join("requests");
     let path=dir.join(kind);
     let temp=dir.join(format!(".{}.{}",kind,uuid::Uuid::new_v4()));
@@ -53,7 +59,7 @@ fn version_tuple(v:&str)->Option<(u32,u32,u32)>{
     let t=(part(p.next()?)?,part(p.next()?)?,part(p.next()?)?);
     if p.next().is_some(){return None}Some(t)
 }
-fn busy_sessions(state:&AppState)->bool{
+pub(crate) fn busy_sessions(state:&AppState)->bool{
     state.hosts.iter().any(|h|!h.viewers.is_empty()) || !state.rdp_streams.is_empty()
 }
 pub async fn status(State(state):State<AppState>,AdminUser(_admin):AdminUser)->Json<Value>{

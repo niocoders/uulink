@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import pathlib
+import pwd
 import re
 import shutil
 import stat
@@ -45,16 +46,19 @@ def fetch(url, dest, max_bytes=200*1024*1024):
     if not dest.is_file() or dest.stat().st_size > max_bytes:
         raise RuntimeError("download size invalid")
 
-def status(state, message, **fields):
+def write_status(filename,state,message,**fields):
     data={"state":state,"message":message,"updated_at":int(time.time()),**fields}
     fd,path=tempfile.mkstemp(prefix=".status-",dir=str(ROOT))
     try:
         with os.fdopen(fd,"w",encoding="utf-8") as f:
             json.dump(data,f,ensure_ascii=False);f.flush();os.fsync(f.fileno())
         os.chmod(path,0o644)
-        os.replace(path,ROOT/"status.json")
+        os.replace(path,ROOT/filename)
     finally:
         if os.path.exists(path):os.unlink(path)
+
+def status(state,message,**fields):return write_status("status.json",state,message,**fields)
+def db_status(state,message,**fields):return write_status("db-status.json",state,message,**fields)
 
 def health(path="/api/health"):
     raw=subprocess.check_output(["curl","--fail","--silent","--max-time","3",HEALTH+path],
@@ -109,6 +113,7 @@ def check():
            current=current,**result)
 
 def consume(kind):
+    limit=256 if kind=='db-migrate' else 64
     src=ROOT/"requests"/kind
     with tempfile.TemporaryDirectory(prefix=".request-",dir=str(ROOT)) as tmp:
         q=pathlib.Path(tmp)/"request"
@@ -116,8 +121,8 @@ def consume(kind):
         except FileNotFoundError:return None
         with os.fdopen(os.open(q,os.O_RDONLY|os.O_NOFOLLOW),"rb") as f:
             st=os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size>64:raise ValueError("invalid request")
-            raw=f.read(65)
+            if not stat.S_ISREG(st.st_mode) or st.st_size>limit:raise ValueError("invalid request")
+            raw=f.read(limit+1)
         return raw.decode("ascii").strip()
 
 def assert_default_install():
@@ -128,8 +133,12 @@ def assert_default_install():
     config=(DATA/"config.toml").read_text(encoding="utf-8")
     if not re.search(r'^\s*db_mode\s*=\s*["\']sqlite["\']\s*$',config,re.M):
         raise RuntimeError("non-SQLite configuration requires manual migration plan")
-    if not re.search(r'^\s*sqlite_path\s*=\s*["\'](?:data/uulink\.db|/opt/uulink/data/uulink\.db)["\']\s*$',config,re.M):
-        raise RuntimeError("custom SQLite path requires manual backup plan")
+    match=re.search(r'^\s*sqlite_path\s*=\s*["\']([^"\']+)["\']\s*$',config,re.M)
+    if not match:raise RuntimeError("SQLite path missing")
+    p=pathlib.Path(match.group(1))
+    p=(p if p.is_absolute() else INSTALL/p).resolve()
+    if os.path.commonpath([str(DATA.resolve()),str(p)])!=str(DATA.resolve()) or not p.is_file():
+        raise RuntimeError("SQLite path must be inside data directory")
     for parent,dirs,files in os.walk(DATA,followlinks=False):
         for name in dirs+files:
             if pathlib.Path(parent,name).is_symlink():raise RuntimeError("symlinks in data directory require manual backup plan")
@@ -218,6 +227,67 @@ def apply(target):
         verify_package(binary,manifest,sig,target)
         apply_binary(binary,target)
 
+def migrate_database(raw):
+    # Only a fixed engine and locally provisioned profile name, never a URL or command.
+    payload=json.loads(raw)
+    engine=payload.get("engine");profile=payload.get("profile")
+    if engine not in ("sqlite","postgres","mysql") or not isinstance(profile,str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,48}",profile):
+        raise ValueError("invalid database profile")
+    if not trusted_install() or BINARY.is_symlink():
+        raise RuntimeError("unsafe service executable")
+    config=DATA/"config.toml"
+    if config.is_symlink() or not config.is_file():raise RuntimeError("unsafe config")
+    old=health("/api/setup/status")
+    if old.get("initialized") is not True:raise RuntimeError("server not initialized")
+    previous=old.get("db_mode")
+    if previous!="sqlite" and payload.get("backup_confirmed") is not True:raise RuntimeError("external source backup not confirmed")
+    user=subprocess.check_output(["systemctl","show","uulink","-p","User","--value"],timeout=8).decode().strip()
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]*",user) or pwd.getpwnam(user).pw_uid==0:
+        raise RuntimeError("dedicated non-root service account required")
+    old_meta=config.stat()
+    stamp=time.strftime("%Y%m%dT%H%M%SZ",time.gmtime())
+    backup=BACKUPS/(stamp+"-db-migration")
+    backup.mkdir(mode=0o700,parents=True,exist_ok=False)
+    shutil.copy2(config,backup/"config.toml");os.chmod(backup/"config.toml",0o600)
+    db_status("migrating","正在停止服务并执行真实目标库迁移；旧源库将保留",source=previous,target=engine)
+    stopped=False
+    try:
+        run(["systemctl","stop","uulink"],60);stopped=True
+        args=["runuser","-u",user,"--",str(BINARY),"db-migrate",engine,profile,"--confirm-maintenance"]
+        if payload.get("backup_confirmed") is True:args.append("--backup-confirmed")
+        # The app itself obtains an exclusive database lock, verifies backup and copies in a transaction.
+        env={**os.environ,"UULINK_CONFIG":str(config)}
+        result=subprocess.check_output(args,cwd=str(INSTALL),env=env,stderr=subprocess.DEVNULL,timeout=600)
+        report=json.loads(result.decode().strip().splitlines()[-1])
+        if not report.get("verified") or report.get("target")!=engine:raise RuntimeError("migration verification failed")
+        run(["systemctl","start","uulink"],60)
+        for _ in range(30):
+            try:
+                actual=health("/api/setup/status")
+                if actual.get("initialized") is True and actual.get("db_mode")==engine:
+                    db_status("succeeded","迁移及新引擎健康检查成功，旧源库保留",source=previous,target=engine,users=report.get("users"),devices=report.get("devices"));return
+            except Exception:pass
+            time.sleep(1)
+        raise RuntimeError("target database health check failed")
+    except Exception:
+        if not stopped:
+            db_status("failed","无法停止服务，未切换数据源");return
+        try:
+            run(["systemctl","stop","uulink"],60)
+            fd,tmp=tempfile.mkstemp(prefix=".db-rollback-",dir=str(DATA));os.close(fd)
+            shutil.copyfile(backup/"config.toml",tmp);os.chown(tmp,old_meta.st_uid,old_meta.st_gid);os.chmod(tmp,0o600);os.replace(tmp,config)
+            run(["systemctl","start","uulink"],60)
+            for _ in range(30):
+                try:
+                    if health("/api/setup/status").get("db_mode")==previous:
+                        db_status("rolled_back","切换未完成，源数据库配置已恢复；目标数据保留供检查");return
+                except Exception:pass
+                time.sleep(1)
+            raise RuntimeError("source restart failed")
+        except Exception:
+            db_status("rollback_failed","恢复旧数据库配置后健康检查未通过，请服务器管理员检查备份与服务")
+            raise
+
 def main():
     parser=argparse.ArgumentParser(description="UULink signed standalone updater")
     parser.add_argument("--manual-version",help="Local operator bootstrap of a signed official release")
@@ -234,6 +304,17 @@ def main():
             # Publish maintenance before moving the apply request out of the spool.
             if args.manual_version is not None:
                 apply(args.manual_version)
+            elif (ROOT/"requests/db-migrate").exists():
+                db_status("migrating","迁移执行器正在准备")
+                try:
+                    request=consume("db-migrate")
+                    if request is not None:migrate_database(request)
+                except Exception:
+                    try: previous_state=json.loads((ROOT/"db-status.json").read_text()).get("state")
+                    except Exception: previous_state=None
+                    if previous_state not in ("rolled_back","rollback_failed","succeeded"):db_status("failed","数据库迁移请求失败，未确认切换完成")
+                    # Database maintenance failure is distinct from binary update.
+                    return
             elif (ROOT/"requests/apply").exists():
                 status("applying","升级执行器正在准备任务")
                 target=consume("apply")

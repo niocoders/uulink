@@ -36,7 +36,7 @@ pub async fn list(
     } else {
         Some(claims.sub)
     };
-    let records = db.list_devices(owner_filter).map_err(|e| {
+    let records = db.list_devices(owner_filter).await.map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
 
@@ -105,7 +105,7 @@ pub async fn register(
         last_ip: String::new(),
         last_seen: Utc::now().to_rfc3339(),
     };
-    db.upsert_device(&rec).map_err(|e| {
+    db.upsert_device(&rec).await.map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
 
@@ -128,7 +128,7 @@ pub async fn update(
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    let device = db.get_device(&device_id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let device = db.get_device(&device_id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     if !can_manage_device(&claims, device.as_ref()) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "没有该设备的管理权限" }))));
     }
@@ -138,7 +138,7 @@ pub async fn update(
         req.remark.as_deref(),
         None, // Access codes are not accepted as authorization in this release.
         bind_uid,
-    )
+    ).await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -151,14 +151,14 @@ pub async fn remove(
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    let device = db.get_device(&device_id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let device = db.get_device(&device_id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     if !can_manage_device(&claims, device.as_ref()) {
         return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "没有该设备的管理权限" }))));
     }
     if state.hosts.contains_key(&device_id) {
         return Err((StatusCode::CONFLICT, Json(json!({"error":"请先在本机停止被控服务，再删除设备"}))));
     }
-    db.delete_device(&device_id)
+    db.delete_device(&device_id).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -186,7 +186,7 @@ pub async fn verify(
         ));
     }
 
-    let dev = db.get_device(&req.device_id).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let dev = db.get_device(&req.device_id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     let authorized = can_control_device(&claims, dev.as_ref());
     if !authorized {
         return Err((

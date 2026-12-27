@@ -76,6 +76,7 @@ Description=Watch fixed UULink update request paths
 [Path]
 PathExists=/var/lib/uulink-updater/requests/check
 PathExists=/var/lib/uulink-updater/requests/apply
+PathExists=/var/lib/uulink-updater/requests/db-migrate
 Unit=uulink-updater.service
 
 [Install]

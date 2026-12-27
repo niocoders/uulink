@@ -51,7 +51,23 @@
       <button class="btn btn-primary" :disabled="updateBusy || !updateStatus.enabled || updateStatus.state !== 'available' || !updateStatus.signed || updateStatus.active_sessions !== 0" @click="startServerUpdate">确认并安装签名更新</button></div>
       <p v-if="!updateStatus.enabled" class="muted">仅支持已安装专用 Linux/systemd 升级器的标准部署。容器及 Windows 服务端暂使用运维工具手动更新。</p>
     </section>
-    <section v-else class="card detail"><h3>数据库与迁移</h3><div class="notice">当前实际存储引擎：SQLite</div><p>PostgreSQL / MySQL 驱动及迁移功能尚未完成，不提供假切换按钮。</p><ol><li>创建源库一致性备份</li><li>验证目标库与版本</li><li>试迁移并核对数据、主键和外键</li><li>暂停写入、确认切流，保留源库用于回滚</li></ol><p class="muted">数据库切换是一项独立运维操作，不随普通配置保存触发。</p></section>
+    <section v-else class="card detail">
+      <div class="section-head"><div><h3>数据库与迁移</h3><p class="muted">真实数据库连接 · 维护窗口内事务迁移 · 源库保留</p></div><button class="btn" :disabled="dbBusy" @click="loadDbStatus">刷新</button></div>
+      <div v-if="dbError" class="notice error">{{dbError}}</div>
+      <dl><div><dt>实际引擎</dt><dd>{{dbState.engine.toUpperCase()}}</dd></div><div><dt>当前配置</dt><dd>{{dbState.profile || '本地 SQLite'}}</dd></div><div><dt>维护执行器</dt><dd>{{dbState.worker_enabled?'已配置':'未配置（只可准备目标）'}}</dd></div><div><dt>迁移状态</dt><dd>{{dbState.migration.state || '未知'}}</dd></div></dl>
+      <div class="notice">{{dbState.migration.message || '尚未执行迁移'}}</div>
+      <div class="cfg-grid" style="margin-top:18px">
+        <div><label class="field-label">目标引擎</label><select v-model="targetEngine" class="select" @change="resetDbPlan"><option value="sqlite">SQLite</option><option value="postgres">PostgreSQL</option><option value="mysql">MySQL</option></select></div>
+        <div><label class="field-label">目标配置名称</label><input v-if="targetEngine==='sqlite'" v-model.trim="targetProfile" class="input" placeholder="新空库名称，例如 migration-01" @input="dbPlan=null"/><select v-else v-model="targetProfile" class="select" @change="dbPlan=null"><option value="">选择本机私有配置</option><option v-for="p in dbProfiles" :key="p.name" :value="p.name">{{p.name}}</option></select></div>
+      </div>
+      <p class="muted">外部连接凭据请由运维人员安全保存在服务端 data/db-profiles 的 0600 私有配置文件中，本页面不收集或返回数据库密码。目标必须为空；准备步骤可能建立空表，不写源数据。</p>
+      <button class="btn" :disabled="dbBusy || !targetProfile || dbState.maintenance_pending" @click="prepareDb">验证连接与准备空目标库</button>
+      <div v-if="dbPlan" class="notice" style="margin-top:12px">拟从 {{dbPlan.source}} 迁移 {{dbPlan.users}} 个用户、{{dbPlan.devices}} 台设备到 {{dbPlan.target}}。尚未复制或切换。</div>
+      <label v-if="dbState.engine !== 'sqlite'" style="display:flex;gap:8px;margin:14px 0"><input type="checkbox" v-model="backupConfirmed"/> 我已确认外部源库的独立一致性备份完成</label>
+      <button class="btn btn-primary" style="margin-top:12px" :disabled="dbBusy || !dbPlan || !dbState.worker_enabled || dbState.maintenance_pending || (dbState.engine !== 'sqlite' && !backupConfirmed)" @click="startDbMigration">确认备份并迁移切换</button>
+      <p class="muted">此为独立的停机运维操作。确认后重新验证目标并暂停新远控连接，迁移逐项核对，旧库及配置保留，启动健康检查失败时恢复原配置。</p>
+      <p v-if="dbState.migration.users !== undefined" class="muted">已核验：{{dbState.migration.users}} 个用户、{{dbState.migration.devices}} 台设备。</p>
+    </section>
   </div>
 </template>
 <script setup lang="ts">
@@ -79,6 +95,16 @@ async function startServerUpdate(){
 }
 watch(tab,v=>{if(updateTimer)window.clearInterval(updateTimer);if(v==='update'){void loadUpdateStatus();updateTimer=window.setInterval(loadUpdateStatus,3000)}});
 onUnmounted(()=>{if(updateTimer)window.clearInterval(updateTimer)});
+const dbState=reactive({engine:'unknown',profile:'',profiles:[] as Array<{name:string;engine:string}>,worker_enabled:false,maintenance_pending:false,migration:{} as Record<string,any>});
+const targetEngine=ref('sqlite'),targetProfile=ref(''),backupConfirmed=ref(false),dbPlan=ref<{source:string;target:string;users:number;devices:number}|null>(null),dbBusy=ref(false),dbError=ref('');
+const dbProfiles=computed(()=>dbState.profiles.filter(p=>p.engine===targetEngine.value));let dbTimer:number|undefined;
+function resetDbPlan(){targetProfile.value='';dbPlan.value=null;backupConfirmed.value=false;}
+async function loadDbStatus(){if(dbBusy.value)return;dbBusy.value=true;try{Object.assign(dbState,await apiRequest('/api/admin/database/status'));dbError.value=''}catch(e:any){dbError.value=e.message||'无法读取数据库状态'}finally{dbBusy.value=false}}
+async function prepareDb(){if(dbBusy.value)return;dbBusy.value=true;dbError.value='';dbPlan.value=null;try{let result=await apiRequest('/api/admin/database/plan',{method:'POST',body:JSON.stringify({engine:targetEngine.value,profile:targetProfile.value})});dbPlan.value=result.plan;}catch(e:any){dbError.value=e.message||'目标准备失败'}finally{dbBusy.value=false}}
+async function startDbMigration(){if(!dbPlan.value||dbBusy.value)return;if(!window.confirm('确认停止远控服务，备份并迁移到 '+targetEngine.value+' / '+targetProfile.value+'？源库保留，维护期间连接会暂停。'))return;dbBusy.value=true;
+  try{await apiRequest('/api/admin/database/start',{method:'POST',body:JSON.stringify({engine:targetEngine.value,profile:targetProfile.value,confirm:true,backup_confirmed:backupConfirmed.value})});dbPlan.value=null;dbState.maintenance_pending=true;dbState.migration={state:'queued',message:'迁移请求已提交'};}catch(e:any){dbError.value=e.message||'迁移请求失败'}finally{dbBusy.value=false}}
+watch(tab,value=>{if(dbTimer)window.clearInterval(dbTimer);if(value==='database'){void loadDbStatus();dbTimer=window.setInterval(loadDbStatus,3000)}});
+onUnmounted(()=>{if(dbTimer)window.clearInterval(dbTimer)});
 const allDevices=ref<DeviceItem[]>([]);
 const allUsers=ref<{id:number;username:string;role:string;created_at:string}[]>([]);
 const filteredDevices=computed(()=>allDevices.value.filter(d=>[d.device_id,d.name,d.remark,d.os].join(' ').toLowerCase().includes(query.value.trim().toLowerCase())));

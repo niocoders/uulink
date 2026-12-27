@@ -1,6 +1,7 @@
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +25,8 @@ pub struct ServerConfig {
     /// 外部数据库 DSN（自定义模式保存）
     #[serde(default)]
     pub external_db_dsn: String,
+    #[serde(default)]
+    pub db_profile: String,
     pub jwt_secret: String,
     pub allow_register: bool,
     pub default_fps: u32,
@@ -42,6 +45,7 @@ impl Default for ServerConfig {
             db_mode: "sqlite".to_string(),
             sqlite_path: "data/uulink.db".to_string(),
             external_db_dsn: String::new(),
+            db_profile: String::new(),
             jwt_secret: generate_random_hex(32),
             allow_register: false,
             default_fps: 60,
@@ -105,6 +109,16 @@ pub fn save_config(path: &Path, cfg: &ServerConfig) -> Result<(), String> {
         }
     }
     let serialized = toml::to_string_pretty(cfg).map_err(|e| format!("序列化配置失败: {e}"))?;
-    fs::write(path, serialized).map_err(|e| format!("写入配置失败: {e}"))?;
+    let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).unwrap_or_else(||Path::new("."));
+    let temp=parent.join(format!(".uulink-config-{}.tmp",generate_random_hex(12)));
+    let mut opts=fs::OpenOptions::new();opts.write(true).create_new(true);
+    #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
+    let result=(|| -> std::io::Result<()> {
+        let mut file=opts.open(&temp)?;file.write_all(serialized.as_bytes())?;file.sync_all()?;drop(file);
+        fs::rename(&temp,path)?;
+        #[cfg(unix)]{fs::File::open(parent)?.sync_all()?;}
+        Ok(())
+    })();
+    if result.is_err(){let _=fs::remove_file(&temp);return Err("原子保存配置失败".into())}
     Ok(())
 }

@@ -13,8 +13,8 @@ pub async fn overview(
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    let users = db.list_users().map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
-    let devices = db.list_devices(None).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
+    let users = db.list_users().await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
+    let devices = db.list_devices(None).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e}))))?;
     let online_hosts = state.hosts.len();
     let active_sessions: usize = state.hosts.iter().map(|h| h.viewers.len()).sum();
     let uptime_secs = (Utc::now() - state.started_at).num_seconds().max(0);
@@ -27,7 +27,7 @@ pub async fn overview(
         "total_devices": devices.len(),
         "online_hosts": online_hosts,
         "active_sessions": active_sessions,
-        "db_mode": "sqlite",
+        "db_mode": db.kind().as_str(),
         "configured_db_mode": cfg.db_mode,
         "brand_name": cfg.brand_name
     })))
@@ -41,9 +41,10 @@ pub async fn get_config(
     Json(json!({
         "brand_name": cfg.brand_name,
         "public_url": cfg.public_url,
-        "db_mode": cfg.db_mode,
+        "db_mode": state.require_db().await.ok().map(|db|db.kind().as_str()).unwrap_or("unknown"),
+        "db_profile": cfg.db_profile,
         "sqlite_path": cfg.sqlite_path,
-        "external_db_configured": !cfg.external_db_dsn.is_empty(),
+        "external_db_configured": !cfg.db_profile.is_empty(),
         "allow_register": cfg.allow_register,
         "default_fps": cfg.default_fps,
         "default_quality": cfg.default_quality,
@@ -105,7 +106,7 @@ pub async fn list_users(
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    let users = db.list_users().map_err(|e| {
+    let users = db.list_users().await.map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
     Ok(Json(json!({ "users": users })))
@@ -118,7 +119,7 @@ pub async fn list_all_devices(
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    let list = db.list_devices(None).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))))?;
+    let list = db.list_devices(None).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":e}))))?;
     let devices: Vec<_> = list
         .into_iter()
         .map(|d| {

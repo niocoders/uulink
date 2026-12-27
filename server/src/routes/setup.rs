@@ -13,7 +13,7 @@ pub async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
         "initialized": cfg.initialized,
         "brand_name": cfg.brand_name,
         "version": env!("CARGO_PKG_VERSION"),
-        "db_mode": "sqlite",
+        "db_mode": state.require_db().await.ok().map(|db|db.kind().as_str()).unwrap_or("sqlite"),
         "allow_register": cfg.allow_register,
         "public_url": cfg.public_url,
         "ice_servers_configured": cfg.ice_servers.len(),
@@ -55,7 +55,7 @@ pub async fn test_db(
             req.sqlite_path.trim()
         };
         validate_setup_sqlite_path(path)?;
-        Database::open(path).map_err(|e| {
+        Database::open(path).await.map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": e })),
@@ -67,7 +67,7 @@ pub async fn test_db(
         })));
     }
 
-    Err((StatusCode::NOT_IMPLEMENTED, Json(json!({"ok":false,"error":"外部数据库迁移与切换尚未实现，当前仅支持真实 SQLite 存储；不会把 TCP 连通性误报为数据库可用"}))))
+    Err((StatusCode::NOT_IMPLEMENTED, Json(json!({"ok":false,"error":"安装向导仅初始化 SQLite；完成后可在管理员后台通过独立数据库迁移流程切换"}))))
 }
 
 #[derive(Deserialize)]
@@ -116,7 +116,7 @@ pub async fn complete(
     }
 
     if req.mode == "custom" && req.db_mode.as_deref().is_some_and(|m| m != "sqlite") {
-        return Err((StatusCode::NOT_IMPLEMENTED, Json(json!({"error":"外部数据库切换尚未实现，请先使用 SQLite"}))));
+        return Err((StatusCode::NOT_IMPLEMENTED, Json(json!({"error":"请先使用 SQLite 初始化，完成后通过管理员后台迁移至已配置的外部数据库"}))));
     }
     if let Some(path) = req.sqlite_path.as_deref().filter(|p| !p.trim().is_empty()) {
         validate_setup_sqlite_path(path.trim())?;
@@ -167,7 +167,7 @@ pub async fn complete(
         cfg.allow_register = false;
     }
 
-    let db = Database::open(&cfg.sqlite_path).map_err(|e| {
+    let db = Database::open(&cfg.sqlite_path).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -175,7 +175,7 @@ pub async fn complete(
     })?;
 
     let pwd_hash = hash_password(&req.admin_password);
-    let admin_user = db.create_user(username, &pwd_hash, "admin").map_err(|e| {
+    let admin_user = db.create_user(username, &pwd_hash, "admin").await.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e })),

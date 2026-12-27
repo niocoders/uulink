@@ -1,6 +1,7 @@
 package com.niocoders.uulink.controller;
 
-import android.app.Activity;
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.Color;
@@ -33,7 +34,7 @@ import java.util.Locale;
  * Android control-only shell. The UI is provided by the chosen HTTPS UULink server.
  * No JavaScript bridge, credential injection, screen capture or accessibility permissions.
  */
-public final class MainActivity extends Activity {
+public final class MainActivity extends ComponentActivity {
     private static final int GREEN = Color.rgb(0,143,103);
     private static final int DARK = Color.rgb(18,47,40);
     private static final int BG = Color.rgb(245,249,247);
@@ -47,6 +48,9 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         prefs = getSharedPreferences("server", MODE_PRIVATE);
         home();
+        getOnBackPressedDispatcher().addCallback(this,new OnBackPressedCallback(true){
+            @Override public void handleOnBackPressed(){if(web!=null)confirmDisconnect();else finish();}
+        });
     }
     private int dp(float n) { return (int)(n * getResources().getDisplayMetrics().density + .5f); }
     private TextView text(String value, float sp, int color) {
@@ -143,6 +147,5 @@ public final class MainActivity extends Activity {
         if(web!=null){View parent=(View)web.getParent();if(parent instanceof LinearLayout)((LinearLayout)parent).removeView(web);web.stopLoading();web.loadUrl("about:blank");web.destroy();web=null;}
         if(clear) clearSessionStorage();
     }
-    @Override public void onBackPressed(){if(web!=null)confirmDisconnect();else super.onBackPressed();}
     @Override protected void onDestroy(){disposeWeb(false);super.onDestroy();}
 }

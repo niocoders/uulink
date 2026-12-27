@@ -87,7 +87,7 @@ async fn handle_host_socket(
         monitors_json: "[]".to_string(),
         last_ip: String::new(),
         last_seen: Utc::now().to_rfc3339(),
-    });
+    }).await;
     if enrollment.is_err() {
         let _ = ws_tx.send(Message::Text(json!({"type":"error","message":"设备登记失败或归属不匹配"}).to_string())).await;
         return;
@@ -144,7 +144,7 @@ async fn handle_host_socket(
                                             .unwrap_or_else(|_| "[]".to_string()),
                                         last_ip: String::new(),
                                         last_seen: Utc::now().to_rfc3339(),
-                                    });
+                                    }).await;
                                 }
                             }
                         }
@@ -225,7 +225,7 @@ async fn handle_control_socket(
     drop(host_ref);
 
     // Fail closed when the database or account is unavailable.
-    let dev_rec = state.require_db().await.ok().and_then(|db| db.get_device(&device_id).ok().flatten());
+    let dev_rec = match state.require_db().await {Ok(db)=>db.get_device(&device_id).await.ok().flatten(),Err(_)=>None};
     let secret = state.config.read().await.jwt_secret.clone();
     let allowed = decode_token(q.token.trim(), &secret).ok()
         .is_some_and(|claims| can_control_device(&claims, dev_rec.as_ref()));

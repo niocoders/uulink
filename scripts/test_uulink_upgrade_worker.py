@@ -1,5 +1,5 @@
 """Hermetic tests: use synthetic files and test-specific ephemeral signatures, never systemctl/production."""
-import hashlib, importlib.util, json, pathlib, subprocess, tempfile, unittest
+import hashlib, importlib.util, json, os, pathlib, pwd, subprocess, tempfile, unittest
 from unittest.mock import patch
 spec=importlib.util.spec_from_file_location("worker", pathlib.Path(__file__).with_name("uulink-upgrade-worker.py"))
 w=importlib.util.module_from_spec(spec);spec.loader.exec_module(w)
@@ -63,5 +63,31 @@ class UpgradeTests(unittest.TestCase):
             self.assertTrue(list((root/"backups").glob("*/data.tar.gz")))
     def test_success_and_backup(self):self.exercise(True)
     def test_failed_health_rollback_preserves_database(self):self.exercise(False)
+
+    def exercise_db_cutover(self, success):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d);inst=root/"install";inst.mkdir();data=inst/"data";data.mkdir()
+            binary=inst/"uulink-server";binary.write_bytes(b"old binary")
+            config=data/"config.toml";config.write_text("sqlite");config.chmod(0o600)
+            user=pwd.getpwuid(os.getuid()).pw_name
+            def fake_command(args,**kw):
+                if args[0]=="systemctl":return user.encode()
+                if args[0]=="runuser":
+                    config.write_text("postgres")
+                    return json.dumps({"verified":True,"target":"postgres","users":2,"devices":1}).encode()
+                raise AssertionError("Unexpected command")
+            def fake_health(path):
+                mode=config.read_text()
+                return {"initialized":True,"db_mode":mode if mode=="sqlite" or success else "unknown"}
+            with patch.multiple(w,ROOT=root,INSTALL=inst,DATA=data,BINARY=binary,BACKUPS=root/"backups"),patch.object(w,"trusted_install",return_value=True),patch.object(w,"run"),patch.object(w.subprocess,"check_output",side_effect=fake_command),patch.object(w,"health",side_effect=fake_health),patch.object(w.time,"sleep"):
+                w.migrate_database(json.dumps({"engine":"postgres","profile":"testdb","backup_confirmed":False}))
+            state=json.loads((root/"db-status.json").read_text())
+            self.assertEqual(state["state"],"succeeded" if success else "rolled_back")
+            self.assertEqual(config.read_text(),"postgres" if success else "sqlite")
+            self.assertTrue(list((root/"backups").glob("*/config.toml")))
+    @unittest.skipIf(os.getuid()==0,"test requires unprivileged synthetic service user")
+    def test_database_switch_health(self):self.exercise_db_cutover(True)
+    @unittest.skipIf(os.getuid()==0,"test requires unprivileged synthetic service user")
+    def test_database_failed_health_restores_config(self):self.exercise_db_cutover(False)
 
 if __name__=="__main__":unittest.main()
