@@ -49,12 +49,17 @@ impl Default for ServerConfig {
             max_bitrate_mbps: 50,
             ice_servers: vec![
                 IceServerConfig {
-                    urls: "stun:stun.l.google.com:19302".to_string(),
+                    urls: "stun:stun.qq.com:3478".to_string(),
                     username: String::new(),
                     credential: String::new(),
                 },
                 IceServerConfig {
                     urls: "stun:stun.miwifi.com:3478".to_string(),
+                    username: String::new(),
+                    credential: String::new(),
+                },
+                IceServerConfig {
+                    urls: "stun:stun.l.google.com:19302".to_string(),
                     username: String::new(),
                     credential: String::new(),
                 },

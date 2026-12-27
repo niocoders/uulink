@@ -1,6 +1,7 @@
 use crate::capture::{capture_jpeg, list_monitors};
 use crate::files::{list_dir, read_file_b64, write_file_b64};
 use crate::input::{handle_key, handle_key_combo, handle_mouse_button, handle_mouse_move, handle_mouse_wheel};
+use crate::p2p::P2pManager;
 use crate::privacy::set_privacy_curtain;
 use crate::rdp::bridge_rdp_stream;
 use arboard::Clipboard;
@@ -76,6 +77,20 @@ pub async fn run_host_agent(
         let target_quality = Arc::new(AtomicU8::new(82));
         let target_scale_pct = Arc::new(AtomicU8::new(100));
 
+        // WebRTC UDP P2P 打洞管理器（打洞成功直传视频帧与键鼠，0 服务器带宽消耗）
+        let p2p = P2pManager::new();
+        let (p2p_sig_tx, mut p2p_sig_rx) = mpsc::unbounded_channel::<String>();
+        let (p2p_ctrl_tx, mut p2p_ctrl_rx) = mpsc::unbounded_channel::<(String, String)>();
+
+        let out_tx_sig = out_tx.clone();
+        let sig_fwd_task = tokio::spawn(async move {
+            while let Some(txt) = p2p_sig_rx.recv().await {
+                if out_tx_sig.send(Message::Text(txt)).is_err() {
+                    break;
+                }
+            }
+        });
+
         // 发送协程
         let stop_send = stop_flag.clone();
         let send_task = tokio::spawn(async move {
@@ -100,10 +115,12 @@ pub async fn run_host_agent(
         let scale_stream = target_scale_pct.clone();
         let stop_stream = stop_flag.clone();
         let tx_stream = out_tx.clone();
+        let p2p_stream = p2p.clone();
 
         let stream_task = tokio::spawn(async move {
             while !stop_stream.load(Ordering::Relaxed) {
-                if vc_stream.load(Ordering::Relaxed) == 0 {
+                let total_viewers = vc_stream.load(Ordering::Relaxed);
+                if total_viewers == 0 {
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     continue;
                 }
@@ -118,8 +135,12 @@ pub async fn run_host_agent(
                     .and_then(|r| r.ok());
 
                 if let Some(jpeg) = frame_res {
-                    if tx_stream.send(Message::Binary(jpeg)).is_err() {
-                        break;
+                    // 优先通过 P2P UDP DataChannel 直传；仅在仍有非 P2P 控制端时走服务端中继
+                    let p2p_sent = p2p_stream.broadcast_frame(&jpeg).await;
+                    if total_viewers > p2p_sent {
+                        if tx_stream.send(Message::Binary(jpeg)).is_err() {
+                            break;
+                        }
                     }
                 }
                 let interval_ms = (1000 / fps).max(8) as u64;
@@ -142,31 +163,76 @@ pub async fn run_host_agent(
             }
         });
 
-        // 接收并执行来自控制端的全部高优先级指令
+        // 接收并执行来自控制端的全部高优先级指令（同时监听 WebSocket 信令与 P2P UDP ctrl 通道）
         while !stop_flag.load(Ordering::Relaxed) {
-            let next_msg = tokio::time::timeout(Duration::from_millis(500), ws_rx.next()).await;
-            match next_msg {
-                Ok(Some(Ok(Message::Text(txt)))) => {
-                    if let Ok(val) = serde_json::from_str::<Value>(&txt) {
-                        let mtype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                        let viewer_id = val
-                            .get("viewer_id")
+            let incoming_txt: Option<(String, String)> = tokio::select! {
+                p2p_msg = p2p_ctrl_rx.recv() => {
+                    p2p_msg
+                }
+                ws_res = tokio::time::timeout(Duration::from_millis(500), ws_rx.next()) => {
+                    match ws_res {
+                        Ok(Some(Ok(Message::Text(txt)))) => Some((String::new(), txt)),
+                        Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
+                        _ => None,
+                    }
+                }
+            };
+
+            if let Some((forced_vid, txt)) = incoming_txt {
+                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                    let mtype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    let viewer_id = if !forced_vid.is_empty() {
+                        forced_vid
+                    } else {
+                        val.get("viewer_id")
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
-                            .to_string();
+                            .to_string()
+                    };
 
-                        match mtype {
-                            "viewer_joined" | "viewer_left" => {
-                                let cnt = val
-                                    .get("viewer_count")
-                                    .and_then(|v| v.as_u64())
-                                    .unwrap_or(0) as usize;
-                                viewer_count.store(cnt, Ordering::Relaxed);
-                                if cnt == 0 && privacy_state.load(Ordering::Relaxed) {
-                                    let _ = set_privacy_curtain(&app, false);
-                                    privacy_state.store(false, Ordering::Relaxed);
-                                }
+                    match mtype {
+                        "p2p_offer" => {
+                            if let Some(sdp) = val.get("sdp").and_then(|v| v.as_str()) {
+                                let p2p_c = p2p.clone();
+                                let vid_c = viewer_id.clone();
+                                let sdp_c = sdp.to_string();
+                                let ice_c = val.get("ice_servers").cloned();
+                                let sig_c = p2p_sig_tx.clone();
+                                let ctrl_c = p2p_ctrl_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = p2p_c
+                                        .handle_offer(vid_c, sdp_c, ice_c.as_ref(), sig_c, ctrl_c)
+                                        .await;
+                                });
                             }
+                        }
+                        "p2p_ice" => {
+                            if let Some(cand) = val.get("candidate").cloned() {
+                                let p2p_c = p2p.clone();
+                                let vid_c = viewer_id.clone();
+                                tokio::spawn(async move {
+                                    p2p_c.handle_ice_candidate(&vid_c, &cand).await;
+                                });
+                            }
+                        }
+                        "viewer_joined" | "viewer_left" => {
+                            let cnt = val
+                                .get("viewer_count")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0) as usize;
+                            viewer_count.store(cnt, Ordering::Relaxed);
+                            if mtype == "viewer_left" && !viewer_id.is_empty() {
+                                let p2p_c = p2p.clone();
+                                let vid_c = viewer_id.clone();
+                                tokio::spawn(async move {
+                                    p2p_c.remove_peer(&vid_c).await;
+                                });
+                            }
+                            if cnt == 0 && privacy_state.load(Ordering::Relaxed) {
+                                let _ = set_privacy_curtain(&app, false);
+                                privacy_state.store(false, Ordering::Relaxed);
+                            }
+                        }
                             "stream_config" => {
                                 if let Some(m) = val.get("monitor").and_then(|v| v.as_u64()) {
                                     target_monitor.store(m as usize, Ordering::Relaxed);
@@ -361,16 +427,15 @@ pub async fn run_host_agent(
                             }
                             _ => {}
                         }
-                    }
                 }
-                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => break,
-                _ => {}
             }
         }
 
+        sig_fwd_task.abort();
         send_task.abort();
         stream_task.abort();
         hb_task.abort();
+        p2p.close_all().await;
         active_viewers.store(0, Ordering::Relaxed);
 
         if !stop_flag.load(Ordering::Relaxed) {

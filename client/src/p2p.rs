@@ -1,0 +1,366 @@
+use bytes::Bytes;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, Mutex,
+};
+use tokio::sync::mpsc;
+use webrtc::api::interceptor_registry::register_default_interceptors;
+use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::APIBuilder;
+use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::RTCDataChannel;
+use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
+use webrtc::ice_transport::ice_server::RTCIceServer;
+use webrtc::interceptor::registry::Registry;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::peer_connection_state::RTCPeerConnectionState;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
+
+const P2P_CHUNK_SIZE: usize = 15_000;
+
+pub struct P2pPeer {
+    pub pc: Arc<RTCPeerConnection>,
+    pub frames_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
+    pub frames_open: Arc<AtomicBool>,
+}
+
+#[derive(Clone)]
+pub struct P2pManager {
+    peers: Arc<Mutex<HashMap<String, Arc<P2pPeer>>>>,
+    frame_seq: Arc<AtomicU32>,
+}
+
+impl P2pManager {
+    pub fn new() -> Self {
+        Self {
+            peers: Arc::new(Mutex::new(HashMap::new())),
+            frame_seq: Arc::new(AtomicU32::new(1)),
+        }
+    }
+
+    /// 获取当前已建立 P2P 直连（frames DataChannel 已打开）的控制端数量
+    pub fn open_peer_count(&self) -> usize {
+        let Ok(map) = self.peers.lock() else {
+            return 0;
+        };
+        map.values()
+            .filter(|p| p.frames_open.load(Ordering::Relaxed))
+            .count()
+    }
+
+    /// 通过 P2P UDP DataChannel 向所有已打洞直连的控制端推送视频帧（8 字节分片头，0 服务器带宽！）
+    pub async fn broadcast_frame(&self, jpeg: &[u8]) -> usize {
+        let channels: Vec<Arc<RTCDataChannel>> = {
+            let Ok(map) = self.peers.lock() else {
+                return 0;
+            };
+            map.values()
+                .filter(|p| p.frames_open.load(Ordering::Relaxed))
+                .filter_map(|p| p.frames_dc.lock().ok().and_then(|g| g.clone()))
+                .collect()
+        };
+
+        if channels.is_empty() {
+            return 0;
+        }
+
+        let frame_id = self.frame_seq.fetch_add(1, Ordering::Relaxed);
+        let total_chunks = ((jpeg.len() + P2P_CHUNK_SIZE - 1) / P2P_CHUNK_SIZE).max(1) as u16;
+        let mut sent_peers = 0usize;
+
+        for dc in channels {
+            // 若发送队列积压过多则跳过本帧，保证低延迟实时跟手
+            if dc.buffered_amount().await > 512 * 1024 {
+                sent_peers += 1;
+                continue;
+            }
+            let mut ok = true;
+            for (idx, chunk) in jpeg.chunks(P2P_CHUNK_SIZE).enumerate() {
+                let mut pkt = Vec::with_capacity(8 + chunk.len());
+                pkt.extend_from_slice(&frame_id.to_be_bytes());
+                pkt.extend_from_slice(&(idx as u16).to_be_bytes());
+                pkt.extend_from_slice(&total_chunks.to_be_bytes());
+                pkt.extend_from_slice(chunk);
+                if dc.send(&Bytes::from(pkt)).await.is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                sent_peers += 1;
+            }
+        }
+        sent_peers
+    }
+
+    /// 处理控制端发来的 WebRTC SDP Offer，执行 STUN/ICE UDP 打洞并回传 Answer
+    pub async fn handle_offer(
+        &self,
+        viewer_id: String,
+        sdp: String,
+        ice_servers_val: Option<&Value>,
+        signal_tx: mpsc::UnboundedSender<String>,
+        ctrl_in_tx: mpsc::UnboundedSender<(String, String)>,
+    ) -> Result<(), String> {
+        // 先关闭该 viewer 旧的 PeerConnection
+        self.remove_peer(&viewer_id).await;
+
+        let mut media_engine = MediaEngine::default();
+        let mut registry = Registry::new();
+        registry = register_default_interceptors(registry, &mut media_engine)
+            .map_err(|e| format!("注册 WebRTC 拦截器失败: {e}"))?;
+
+        let api = APIBuilder::new()
+            .with_media_engine(media_engine)
+            .with_interceptor_registry(registry)
+            .build();
+
+        let mut ice_servers = parse_ice_servers(ice_servers_val);
+        if ice_servers.is_empty() {
+            ice_servers = default_ice_servers();
+        }
+
+        let pc = Arc::new(
+            api.new_peer_connection(RTCConfiguration {
+                ice_servers,
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("创建 PeerConnection 失败: {e}"))?,
+        );
+
+        let frames_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
+        let frames_open = Arc::new(AtomicBool::new(false));
+
+        let peer = Arc::new(P2pPeer {
+            pc: pc.clone(),
+            frames_dc: frames_dc.clone(),
+            frames_open: frames_open.clone(),
+        });
+
+        if let Ok(mut map) = self.peers.lock() {
+            map.insert(viewer_id.clone(), peer);
+        }
+
+        // 监听本地 ICE 候选并通过信令发给控制端
+        let sig_ice = signal_tx.clone();
+        let vid_ice = viewer_id.clone();
+        pc.on_ice_candidate(Box::new(move |cand: Option<RTCIceCandidate>| {
+            let sig = sig_ice.clone();
+            let vid = vid_ice.clone();
+            Box::pin(async move {
+                if let Some(c) = cand {
+                    if let Ok(init) = c.to_json() {
+                        let _ = sig.send(
+                            json!({
+                                "type": "p2p_ice",
+                                "viewer_id": vid,
+                                "candidate": init
+                            })
+                            .to_string(),
+                        );
+                    }
+                }
+            })
+        }));
+
+        // 监听连接断开自动清理，无缝回落服务端中继
+        let peers_state = self.peers.clone();
+        let vid_state = viewer_id.clone();
+        let open_state = frames_open.clone();
+        pc.on_peer_connection_state_change(Box::new(move |st: RTCPeerConnectionState| {
+            let peers = peers_state.clone();
+            let vid = vid_state.clone();
+            let open = open_state.clone();
+            Box::pin(async move {
+                if matches!(
+                    st,
+                    RTCPeerConnectionState::Failed
+                        | RTCPeerConnectionState::Disconnected
+                        | RTCPeerConnectionState::Closed
+                ) {
+                    open.store(false, Ordering::Relaxed);
+                    if let Ok(mut map) = peers.lock() {
+                        map.remove(&vid);
+                    }
+                }
+            })
+        }));
+
+        // 接收控制端创建的 frames / ctrl DataChannel
+        let dc_slot = frames_dc.clone();
+        let dc_open = frames_open.clone();
+        let ctrl_tx = ctrl_in_tx.clone();
+        let vid_dc = viewer_id.clone();
+        pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+            let label = dc.label().to_string();
+            let slot = dc_slot.clone();
+            let open_flag = dc_open.clone();
+            let c_tx = ctrl_tx.clone();
+            let vid = vid_dc.clone();
+            Box::pin(async move {
+                if label == "frames" {
+                    let dc_for_open = dc.clone();
+                    let slot_open = slot.clone();
+                    let flag_open = open_flag.clone();
+                    dc.on_open(Box::new(move || {
+                        let d = dc_for_open.clone();
+                        let s = slot_open.clone();
+                        let f = flag_open.clone();
+                        Box::pin(async move {
+                            if let Ok(mut g) = s.lock() {
+                                *g = Some(d);
+                            }
+                            f.store(true, Ordering::Relaxed);
+                        })
+                    }));
+
+                    let flag_close = open_flag.clone();
+                    let slot_close = slot.clone();
+                    dc.on_close(Box::new(move || {
+                        let f = flag_close.clone();
+                        let s = slot_close.clone();
+                        Box::pin(async move {
+                            f.store(false, Ordering::Relaxed);
+                            if let Ok(mut g) = s.lock() {
+                                *g = None;
+                            }
+                        })
+                    }));
+                } else if label == "ctrl" {
+                    // 通过 P2P UDP 直接接收键鼠控制指令，超低延迟！
+                    dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                        let tx = c_tx.clone();
+                        let v = vid.clone();
+                        Box::pin(async move {
+                            if let Ok(txt) = String::from_utf8(msg.data.to_vec()) {
+                                let _ = tx.send((v, txt));
+                            }
+                        })
+                    }));
+                }
+            })
+        }));
+
+        let offer = RTCSessionDescription::offer(sdp)
+            .map_err(|e| format!("解析 SDP Offer 失败: {e}"))?;
+        pc.set_remote_description(offer)
+            .await
+            .map_err(|e| format!("设置 RemoteDescription 失败: {e}"))?;
+
+        let answer = pc
+            .create_answer(None)
+            .await
+            .map_err(|e| format!("生成 SDP Answer 失败: {e}"))?;
+        pc.set_local_description(answer.clone())
+            .await
+            .map_err(|e| format!("设置 LocalDescription 失败: {e}"))?;
+
+        let _ = signal_tx.send(
+            json!({
+                "type": "p2p_answer",
+                "viewer_id": viewer_id,
+                "sdp": answer.sdp
+            })
+            .to_string(),
+        );
+
+        Ok(())
+    }
+
+    pub async fn handle_ice_candidate(&self, viewer_id: &str, cand_val: &Value) {
+        let pc_opt = self
+            .peers
+            .lock()
+            .ok()
+            .and_then(|map| map.get(viewer_id).map(|p| p.pc.clone()));
+        let Some(pc) = pc_opt else {
+            return;
+        };
+        if let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(cand_val.clone()) {
+            let _ = pc.add_ice_candidate(init).await;
+        }
+    }
+
+    pub async fn remove_peer(&self, viewer_id: &str) {
+        let removed = self
+            .peers
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(viewer_id));
+        if let Some(peer) = removed {
+            peer.frames_open.store(false, Ordering::Relaxed);
+            let _ = peer.pc.close().await;
+        }
+    }
+
+    pub async fn close_all(&self) {
+        let all: Vec<Arc<P2pPeer>> = self
+            .peers
+            .lock()
+            .ok()
+            .map(|mut map| map.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+        for peer in all {
+            peer.frames_open.store(false, Ordering::Relaxed);
+            let _ = peer.pc.close().await;
+        }
+    }
+}
+
+fn default_ice_servers() -> Vec<RTCIceServer> {
+    vec![RTCIceServer {
+        urls: vec![
+            "stun:stun.qq.com:3478".to_string(),
+            "stun:stun.miwifi.com:3478".to_string(),
+            "stun:stun.l.google.com:19302".to_string(),
+        ],
+        ..Default::default()
+    }]
+}
+
+fn parse_ice_servers(val: Option<&Value>) -> Vec<RTCIceServer> {
+    let Some(arr) = val.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let urls: Vec<String> = if let Some(u) = item.get("urls").and_then(|v| v.as_str()) {
+            if u.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![u.trim().to_string()]
+            }
+        } else if let Some(list) = item.get("urls").and_then(|v| v.as_array()) {
+            list.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if urls.is_empty() {
+            continue;
+        }
+        let username = item
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let credential = item
+            .get("credential")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        out.push(RTCIceServer {
+            urls,
+            username,
+            credential,
+            ..Default::default()
+        });
+    }
+    out
+}

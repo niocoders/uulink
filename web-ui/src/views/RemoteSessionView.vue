@@ -27,6 +27,13 @@
             class="sig-dot"
             :style="{ background: rttColor }"
           ></span>
+          <span
+            class="net-tag"
+            :class="transportMode === 'p2p' ? 'p2p' : 'relay'"
+          >
+            {{ transportMode === 'p2p' ? 'P2P 直连' : '中继转发' }}
+          </span>
+          <i>|</i>
           <span class="mono">{{ rttMs }}ms</span>
           <i>|</i>
           <span class="mono">{{ fps }} FPS</span>
@@ -290,11 +297,18 @@ const rttMs = ref(0);
 const fps = ref(0);
 const canvasW = ref(1920);
 const canvasH = ref(1080);
+const transportMode = ref<'relay' | 'p2p'>('relay');
 
 const remoteDir = ref('.');
 const fileItems = ref<RemoteFileItem[]>([]);
 
 let ws: WebSocket | null = null;
+let pc: RTCPeerConnection | null = null;
+let ctrlDc: RTCDataChannel | null = null;
+let framesDc: RTCDataChannel | null = null;
+let pendingIce: RTCIceCandidateInit[] = [];
+const frameBuckets = new Map<number, { total: number; received: number; parts: Uint8Array[] }>();
+
 let pingTimer: number | undefined;
 let fpsCounter = 0;
 let fpsTimer: number | undefined;
@@ -308,9 +322,138 @@ const rttColor = computed(() => {
   return '#f53f3f';
 });
 
-function sendJson(obj: Record<string, unknown>) {
+function sendWs(obj: Record<string, unknown>) {
   if (ws && ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(obj));
+  }
+}
+
+function sendJson(obj: Record<string, unknown>) {
+  const t = String(obj.type || '');
+  // 键鼠与高频控制优先走 P2P UDP DataChannel，其它信令/心跳走 WebSocket
+  const isRealtimeInput =
+    t.startsWith('mouse_') || t.startsWith('key_') || t === 'stream_config';
+  if (isRealtimeInput && ctrlDc && ctrlDc.readyState === 'open') {
+    try {
+      ctrlDc.send(JSON.stringify(obj));
+      return;
+    } catch {
+      // fall back to WebSocket
+    }
+  }
+  sendWs(obj);
+}
+
+function handleP2pFrameChunk(buf: ArrayBuffer) {
+  if (buf.byteLength <= 8) return;
+  const dv = new DataView(buf);
+  const frameId = dv.getUint32(0, false);
+  const chunkIdx = dv.getUint16(4, false);
+  const totalChunks = dv.getUint16(6, false);
+  if (totalChunks === 0 || chunkIdx >= totalChunks) return;
+
+  let bucket = frameBuckets.get(frameId);
+  if (!bucket) {
+    if (frameBuckets.size > 6) {
+      const oldest = frameBuckets.keys().next().value;
+      if (oldest !== undefined) frameBuckets.delete(oldest);
+    }
+    bucket = {
+      total: totalChunks,
+      received: 0,
+      parts: new Array<Uint8Array>(totalChunks),
+    };
+    frameBuckets.set(frameId, bucket);
+  }
+  if (!bucket.parts[chunkIdx]) {
+    bucket.parts[chunkIdx] = new Uint8Array(buf, 8);
+    bucket.received += 1;
+  }
+  if (bucket.received === bucket.total) {
+    frameBuckets.delete(frameId);
+    renderFrame(new Blob(bucket.parts as BlobPart[], { type: 'image/jpeg' }));
+  }
+}
+
+function closeP2p() {
+  transportMode.value = 'relay';
+  frameBuckets.clear();
+  pendingIce = [];
+  if (ctrlDc) {
+    try { ctrlDc.close(); } catch {}
+    ctrlDc = null;
+  }
+  if (framesDc) {
+    try { framesDc.close(); } catch {}
+    framesDc = null;
+  }
+  if (pc) {
+    try { pc.close(); } catch {}
+    pc = null;
+  }
+}
+
+async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?: string; credential?: string }>) {
+  if (typeof RTCPeerConnection === 'undefined') return;
+  closeP2p();
+  try {
+    const iceServers: RTCIceServer[] = (rawIceServers || [])
+      .filter((s) => s && s.urls)
+      .map((s) => ({
+        urls: s.urls,
+        ...(s.username ? { username: s.username } : {}),
+        ...(s.credential ? { credential: s.credential } : {}),
+      }));
+    if (!iceServers.length) {
+      iceServers.push(
+        { urls: 'stun:stun.qq.com:3478' },
+        { urls: 'stun:stun.miwifi.com:3478' },
+        { urls: 'stun:stun.l.google.com:19302' }
+      );
+    }
+
+    pc = new RTCPeerConnection({ iceServers });
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate) {
+        sendWs({ type: 'p2p_ice', candidate: ev.candidate.toJSON() });
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      const st = pc?.connectionState;
+      if (st === 'failed' || st === 'disconnected' || st === 'closed') {
+        transportMode.value = 'relay';
+      }
+    };
+
+    ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
+    framesDc = pc.createDataChannel('frames', { ordered: true });
+    framesDc.binaryType = 'arraybuffer';
+    framesDc.onopen = () => {
+      transportMode.value = 'p2p';
+      emit('toast', '已自动建立 P2P 点对点直连（0 服务器带宽消耗）');
+    };
+    framesDc.onclose = () => {
+      transportMode.value = 'relay';
+    };
+    framesDc.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        handleP2pFrameChunk(ev.data);
+      } else if (ev.data instanceof Blob) {
+        ev.data.arrayBuffer().then(handleP2pFrameChunk).catch(() => {});
+      }
+    };
+
+    const offer = await pc.createOffer();
+    await pc.setLocalDescription(offer);
+    sendWs({
+      type: 'p2p_offer',
+      sdp: offer.sdp,
+      ice_servers: iceServers,
+    });
+  } catch {
+    closeP2p();
   }
 }
 
@@ -521,7 +664,23 @@ onMounted(() => {
         monitors.value = msg.monitors || [];
         statusText.value = '握手成功，正在加载远程桌面画面...';
         pushQualityConfig();
+        startP2pHandshake(msg.ice_servers || []);
         if (props.openFiles) requestFileList('.');
+      } else if (msg.type === 'p2p_answer' && msg.sdp && pc) {
+        pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+          .then(async () => {
+            for (const c of pendingIce) {
+              await pc?.addIceCandidate(c).catch(() => {});
+            }
+            pendingIce = [];
+          })
+          .catch(() => {});
+      } else if (msg.type === 'p2p_ice' && msg.candidate && pc) {
+        if (pc.remoteDescription) {
+          pc.addIceCandidate(msg.candidate).catch(() => {});
+        } else {
+          pendingIce.push(msg.candidate);
+        }
       } else if (msg.type === 'monitors') {
         monitors.value = msg.monitors || [];
       } else if (msg.type === 'file_list_res') {
@@ -565,6 +724,7 @@ onMounted(() => {
 onUnmounted(() => {
   if (pingTimer) clearInterval(pingTimer);
   if (fpsTimer) clearInterval(fpsTimer);
+  closeP2p();
   if (ws) ws.close();
 });
 </script>
@@ -620,6 +780,20 @@ onUnmounted(() => {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+}
+.net-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+.net-tag.p2p {
+  background: rgba(0, 185, 107, 0.28);
+  color: #4ade80;
+}
+.net-tag.relay {
+  background: rgba(47, 107, 255, 0.25);
+  color: #93c5fd;
 }
 .hud-sel {
   height: 26px;

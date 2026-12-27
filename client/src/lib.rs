@@ -2,6 +2,7 @@ mod capture;
 mod files;
 mod host_agent;
 mod input;
+mod p2p;
 mod privacy;
 mod rdp;
 mod updater;

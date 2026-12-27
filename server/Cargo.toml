@@ -1,6 +1,6 @@
 [package]
 name = "uulink-server"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Ultra-lightweight Rust remote desktop server (Setup Wizard + P2P Signaling + Relay + Embedded Web Console)"
 license = "MIT"
