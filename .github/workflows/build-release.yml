@@ -39,6 +39,7 @@ jobs:
         run: |
           node scripts/check-version.mjs "$RELEASE_TAG"
           bash -n scripts/install-server-updater.sh
+          python3 scripts/test_install_server_updater.py
           python3 scripts/test_uulink_upgrade_worker.py
   build-server-linux:
     name: Server (Linux x86_64 Static MUSL)
