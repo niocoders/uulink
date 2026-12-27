@@ -1,11 +1,11 @@
-use crate::auth::AuthUser;
+use crate::auth::decode_token;
 use crate::state::AppState;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -23,16 +23,18 @@ pub struct CreateTunnelReq {
     pub public_host: String,
     #[serde(default = "default_rdp_port")]
     pub target_port: u16,
+    #[serde(default)]
+    pub password: String,
 }
 
 fn default_rdp_port() -> u16 {
     3389
 }
 
-/// 为指定在线 Windows 设备开辟一个临时 MSTSC (RDP) 透明转发端口
+/// 为指定在线 Windows 设备开辟临时 MSTSC (RDP) 透明转发端口（支持账号 Token 免密或设备验证码鉴权）
 pub async fn create_rdp_tunnel(
     State(state): State<AppState>,
-    AuthUser(_claims): AuthUser,
+    headers: HeaderMap,
     Path(device_id): Path<String>,
     Json(req): Json<CreateTunnelReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
@@ -44,6 +46,48 @@ pub async fn create_rdp_tunnel(
     };
     let host_tx = host_ref.tx.clone();
     drop(host_ref);
+
+    // 鉴权：本人账号 / 管理员 Token，或者设备访问密码匹配
+    let dev_rec = state
+        .require_db()
+        .await
+        .ok()
+        .and_then(|db| db.get_device(&device_id).ok().flatten());
+
+    let mut allowed = false;
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = auth_hdr
+            .strip_prefix("Bearer ")
+            .or_else(|| auth_hdr.strip_prefix("bearer "))
+        {
+            let secret = state.config.read().await.jwt_secret.clone();
+            if let Ok(claims) = decode_token(tok.trim(), &secret) {
+                if claims.role == "admin"
+                    || dev_rec.as_ref().and_then(|d| d.owner_id) == Some(claims.sub)
+                {
+                    allowed = true;
+                }
+            }
+        }
+    }
+    if !allowed {
+        match &dev_rec {
+            Some(d) if d.access_password.is_empty() || d.access_password == req.password => {
+                allowed = true;
+            }
+            None => allowed = true,
+            _ => {}
+        }
+    }
+    if !allowed {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "设备验证码错误，或请先登录设备所属账号" })),
+        ));
+    }
 
     // 优先在 13389-13489 端口段内绑定（便于云服务器安全组集中放行），否则回退随机端口
     let mut listener_opt = None;
@@ -62,15 +106,15 @@ pub async fn create_rdp_tunnel(
             )
         })?,
     };
-    let assigned_port = listener
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(13389);
+    let assigned_port = listener.local_addr().map(|a| a.port()).unwrap_or(13389);
 
     let tunnel_id = Uuid::new_v4().to_string();
-    let target_port = if req.target_port == 0 { 3389 } else { req.target_port };
+    let target_port = if req.target_port == 0 {
+        3389
+    } else {
+        req.target_port
+    };
 
-    // 后台等待原生 mstsc.exe TCP 连入（最多等待 10 分钟，支持多次重连直到超时）
     let state_clone = state.clone();
     let tid_clone = tunnel_id.clone();
     let dev_clone = device_id.clone();
@@ -89,7 +133,6 @@ pub async fn create_rdp_tunnel(
                 .rdp_streams
                 .insert(conn_id.clone(), (to_tcp_tx, Some(from_tcp_rx)));
 
-            // 通知被控端打开一条指向 127.0.0.1:<target_port> 的加密 WebSocket 字节流通道
             let _ = host_tx.send(Message::Text(
                 json!({
                     "type": "rdp_open",
@@ -149,7 +192,7 @@ pub async fn create_rdp_tunnel(
             .unwrap_or("127.0.0.1")
             .to_string()
     } else {
-        "你的服务器IP".to_string()
+        "127.0.0.1".to_string()
     };
 
     let address = format!("{display_host}:{assigned_port}");
@@ -165,7 +208,6 @@ pub async fn create_rdp_tunnel(
     })))
 }
 
-/// 被控端接入的二进制 RDP 字节流中继 WebSocket
 pub async fn ws_rdp_bridge(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
@@ -218,7 +260,6 @@ pub struct RdpFileQuery {
     pub username: String,
 }
 
-/// 生成标准 Windows .rdp 文件，浏览器点击下载后双击即可直接打开 mstsc.exe 连接
 pub async fn download_rdp_file(
     Path(device_id): Path<String>,
     Query(q): Query<RdpFileQuery>,

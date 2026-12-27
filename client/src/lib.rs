@@ -225,6 +225,13 @@ fn launch_mstsc(address: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn window_start_dragging(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.start_dragging();
+    }
+}
+
+#[tauri::command]
 fn window_minimize(app: AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.minimize();
@@ -298,6 +305,7 @@ pub fn run() {
             check_rdp_status,
             enable_windows_rdp,
             launch_mstsc,
+            window_start_dragging,
             window_minimize,
             window_toggle_maximize,
             window_close

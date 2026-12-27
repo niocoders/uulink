@@ -78,6 +78,11 @@ export const desktopBridge = {
     return tauriInvoke<string>('launch_mstsc', { address });
   },
 
+  async startDragging(): Promise<void> {
+    if (!isTauriEnv()) return;
+    await tauriInvoke('window_start_dragging');
+  },
+
   async minimizeWindow(): Promise<void> {
     if (!isTauriEnv()) return;
     await tauriInvoke('window_minimize');

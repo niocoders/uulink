@@ -1,8 +1,18 @@
 <template>
   <div class="admin-wrap">
+    <div class="page-head">
+      <h2>服务端管理控制台</h2>
+      <button
+        class="btn btn-sm"
+        @click="loadAll"
+      >
+        刷新数据
+      </button>
+    </div>
+
     <div class="stat-grid">
       <div class="card stat-card">
-        <div class="s-label">在线主机</div>
+        <div class="s-label">在线被控主机</div>
         <div class="s-val mono">{{ overview.online_hosts }}</div>
       </div>
       <div class="card stat-card">
@@ -10,35 +20,35 @@
         <div class="s-val mono">{{ overview.active_sessions }}</div>
       </div>
       <div class="card stat-card">
-        <div class="s-label">总设备 / 用户</div>
+        <div class="s-label">注册设备 / 用户</div>
         <div class="s-val mono">{{ overview.total_devices }} / {{ overview.total_users }}</div>
       </div>
       <div class="card stat-card">
-        <div class="s-label">存储引擎</div>
+        <div class="s-label">数据存储引擎</div>
         <div class="s-val">{{ overview.db_mode?.toUpperCase() || 'SQLITE' }}</div>
       </div>
     </div>
 
     <section class="card">
-      <h3 style="margin: 0 0 14px">系统热配置（修改后即时生效，无需重启服务端）</h3>
+      <h3 class="sec-title">系统参数热配置（保存即时生效，无需重启服务端）</h3>
       <div class="cfg-grid">
         <div>
-          <label>品牌名称</label>
+          <label class="field-label">品牌名称</label>
           <input
             v-model="cfg.brand_name"
             class="input"
           />
         </div>
         <div>
-          <label>公网访问地址</label>
+          <label class="field-label">公网访问地址（用于生成 MSTSC .rdp 地址）</label>
           <input
             v-model="cfg.public_url"
             class="input"
-            placeholder="https://desk.example.com"
+            placeholder="http://你的服务器IP:9527"
           />
         </div>
         <div>
-          <label>自助注册策略</label>
+          <label class="field-label">新用户注册策略</label>
           <select
             v-model="cfg.allow_register"
             class="select"
@@ -48,7 +58,7 @@
           </select>
         </div>
         <div>
-          <label>默认最高帧率 (FPS)</label>
+          <label class="field-label">默认目标帧率 (FPS)</label>
           <input
             v-model.number="cfg.default_fps"
             type="number"
@@ -56,7 +66,7 @@
           />
         </div>
       </div>
-      <div style="margin-top: 14px">
+      <div style="margin-top: 16px">
         <button
           class="btn btn-primary"
           @click="saveConfig"
@@ -67,7 +77,7 @@
     </section>
 
     <section class="card">
-      <h3 style="margin: 0 0 12px">全站设备总控台（支持 Web 一键接管）</h3>
+      <h3 class="sec-title">全站设备总览（支持一键网页接管与 MSTSC 直连）</h3>
       <div class="table-wrap">
         <table>
           <thead>
@@ -75,8 +85,8 @@
               <th>状态</th>
               <th>设备代码</th>
               <th>名称 / 备注</th>
-              <th>系统</th>
-              <th>操作</th>
+              <th>操作系统</th>
+              <th>快捷接管</th>
             </tr>
           </thead>
           <tbody>
@@ -89,20 +99,33 @@
                   class="badge"
                   :class="d.online ? 'badge-online' : 'badge-offline'"
                 >
+                  <span
+                    class="dot"
+                    :class="d.online ? 'dot-green' : 'dot-gray'"
+                  ></span>
                   {{ d.online ? '在线' : '离线' }}
                 </span>
               </td>
-              <td class="mono">{{ d.device_id }}</td>
+              <td class="mono">{{ formatDeviceCode(d.device_id) }}</td>
               <td>{{ d.remark || d.name }}</td>
               <td>{{ d.os }}</td>
               <td>
-                <button
-                  class="btn btn-primary btn-sm"
-                  :disabled="!d.online"
-                  @click="emit('open-remote', { deviceId: d.device_id, password: '', openFiles: false })"
-                >
-                  🌐 网页接管
-                </button>
+                <div style="display: flex; gap: 8px">
+                  <button
+                    class="btn btn-primary btn-sm"
+                    :disabled="!d.online"
+                    @click="emit('open-remote', { deviceId: d.device_id, password: '', openFiles: false })"
+                  >
+                    网页接管
+                  </button>
+                  <button
+                    class="btn btn-mstsc btn-sm"
+                    :disabled="!d.online"
+                    @click="emit('open-mstsc', { deviceId: d.device_id, password: '' })"
+                  >
+                    MSTSC 接管
+                  </button>
+                </div>
               </td>
             </tr>
           </tbody>
@@ -114,10 +137,11 @@
 
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
-import { apiRequest, type DeviceItem } from '../api';
+import { apiRequest, formatDeviceCode, type DeviceItem } from '../api';
 
 const emit = defineEmits<{
   (e: 'open-remote', payload: { deviceId: string; password: string; openFiles: boolean }): void;
+  (e: 'open-mstsc', payload: { deviceId: string; password: string }): void;
   (e: 'toast', msg: string): void;
 }>();
 
@@ -159,7 +183,7 @@ async function saveConfig() {
       method: 'PUT',
       body: JSON.stringify(cfg),
     });
-    emit('toast', '系统配置已热更新生效');
+    emit('toast', '服务端配置已热更新生效');
   } catch (e: any) {
     emit('toast', e.message || '保存失败');
   }
@@ -172,10 +196,24 @@ onMounted(loadAll);
 .admin-wrap {
   height: 100%;
   overflow-y: auto;
-  padding: 24px 28px 36px;
+  padding: 22px 26px 36px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
+}
+.page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.page-head h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.sec-title {
+  margin: 0 0 14px;
+  font-size: 15px;
+  color: var(--text-1);
 }
 .stat-grid {
   display: grid;
@@ -189,24 +227,18 @@ onMounted(loadAll);
 }
 .stat-card .s-label {
   font-size: 12px;
-  color: #94a3b8;
+  color: var(--text-3);
 }
 .stat-card .s-val {
   margin-top: 8px;
   font-size: 26px;
   font-weight: 700;
-  color: #60a5fa;
+  color: var(--primary);
 }
 .cfg-grid {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
-  gap: 12px;
-}
-.cfg-grid label {
-  display: block;
-  font-size: 12px;
-  color: #94a3b8;
-  margin-bottom: 6px;
+  gap: 14px;
 }
 .table-wrap {
   overflow-x: auto;
@@ -219,11 +251,12 @@ table {
 th,
 td {
   text-align: left;
-  padding: 10px 12px;
+  padding: 11px 12px;
   border-bottom: 1px solid var(--border);
 }
 th {
-  color: #94a3b8;
-  font-weight: 600;
+  color: var(--text-3);
+  font-weight: 500;
+  background: var(--bg-soft);
 }
 </style>

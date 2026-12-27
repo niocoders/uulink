@@ -1,141 +1,407 @@
 <template>
-  <div class="app-root">
-    <!-- Tauri 桌面端原生拖拽标题栏 -->
+  <div class="uu-shell">
+    <!-- 顶部无边框标题栏（Tauri 桌面端显示窗口控制按钮，Web 端显示清爽顶栏） -->
     <header
-      v-if="isDesktop"
-      class="desktop-titlebar"
+      class="uu-titlebar"
       data-tauri-drag-region
+      @mousedown="onTitlebarMouseDown"
+      @dblclick="onTitlebarDblClick"
     >
       <div
-        class="tb-brand"
+        class="tb-left"
         data-tauri-drag-region
       >
-        <span class="dot dot-green"></span>
-        <span>{{ brandName }}</span>
-        <span class="badge badge-blue">Rust Native</span>
+        <div class="uu-logo">
+          <svg
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="#fff"
+            stroke-width="2.6"
+            stroke-linecap="round"
+          >
+            <path d="M5 7v5a4 4 0 0 0 8 0V7" />
+            <path d="M13 7v5a4 4 0 0 0 6 3.46V7" />
+          </svg>
+        </div>
+        <span class="uu-brand-text">{{ brandName }}</span>
       </div>
-      <div class="tb-controls">
+
+      <div class="tb-right">
+        <!-- 服务器状态胶囊：点击直接跳「设置 -> 服务器设置」 -->
         <button
-          class="tb-btn"
-          @click="desktopBridge.minimizeWindow()"
+          class="server-pill"
+          title="点击配置自建服务器地址"
+          @click="goSettings('server')"
         >
-          ─
+          <span
+            class="dot"
+            :class="serverConnected ? 'dot-green' : 'dot-gray'"
+          ></span>
+          <span class="mono">{{ serverShortLabel }}</span>
         </button>
-        <button
-          class="tb-btn"
-          @click="desktopBridge.toggleMaximizeWindow()"
-        >
-          ☐
-        </button>
-        <button
-          class="tb-btn close"
-          @click="desktopBridge.closeWindow()"
-        >
-          ✕
-        </button>
+
+        <template v-if="isDesktop">
+          <button
+            class="win-ctrl"
+            title="最小化"
+            @click="desktopBridge.minimizeWindow()"
+          >
+            <svg
+              viewBox="0 0 12 12"
+              width="11"
+              height="11"
+            >
+              <rect
+                x="1.5"
+                y="5.5"
+                width="9"
+                height="1.2"
+                fill="currentColor"
+              />
+            </svg>
+          </button>
+          <button
+            class="win-ctrl"
+            title="最大化"
+            @click="desktopBridge.toggleMaximizeWindow()"
+          >
+            <svg
+              viewBox="0 0 12 12"
+              width="11"
+              height="11"
+            >
+              <rect
+                x="1.8"
+                y="1.8"
+                width="8.4"
+                height="8.4"
+                rx="1.2"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1.2"
+              />
+            </svg>
+          </button>
+          <button
+            class="win-ctrl close"
+            title="最小化到托盘"
+            @click="desktopBridge.closeWindow()"
+          >
+            <svg
+              viewBox="0 0 12 12"
+              width="11"
+              height="11"
+            >
+              <path
+                d="M2.2 2.2L9.8 9.8M9.8 2.2L2.2 9.8"
+                stroke="currentColor"
+                stroke-width="1.3"
+                stroke-linecap="round"
+              />
+            </svg>
+          </button>
+        </template>
       </div>
     </header>
 
+    <!-- 仅在浏览器打开尚未初始化的新服务端时弹出安装向导 -->
     <div
-      class="app-body"
-      :class="{ 'has-titlebar': isDesktop }"
+      v-if="needSetupWizard"
+      class="uu-main"
     >
-      <!-- 1. 服务端首次启动初始化引导 -->
-      <SetupWizard
-        v-if="stage === 'setup'"
-        @completed="onSetupCompleted"
-      />
+      <SetupWizard @completed="onSetupCompleted" />
+    </div>
 
-      <!-- 2. 登录 / 注册 -->
-      <AuthView
-        v-else-if="stage === 'auth'"
-        :brand-name="brandName"
-        :allow-register="allowRegister"
-        @authenticated="onAuthenticated"
-        @server-changed="bootstrap"
-      />
+    <!-- UU 远程经典主工作台：左侧图标窄栏 + 右侧内容区 -->
+    <div
+      v-else
+      class="uu-main"
+    >
+      <aside class="uu-rail">
+        <!-- 顶部用户头像 / 登录入口 -->
+        <div
+          class="user-box"
+          :title="currentUser ? `${currentUser.username}（点击切换或退出）` : '点击登录账号'"
+          @click="handleUserBoxClick"
+        >
+          <div
+            class="avatar"
+            :class="{ logged: Boolean(currentUser) }"
+          >
+            {{ currentUser ? currentUser.username.slice(0, 1).toUpperCase() : '登' }}
+          </div>
+          <div class="u-name">
+            {{ currentUser ? currentUser.username : '未登录' }}
+          </div>
+        </div>
 
-      <!-- 3. 主工作台（侧边栏 + 主控台/管理台） -->
-      <div
-        v-else-if="stage === 'app'"
-        class="workspace"
-      >
-        <aside class="sidebar">
-          <div class="sb-brand">
-            <div class="sb-logo">UU</div>
-            <div>
-              <div class="sb-name">{{ brandName }}</div>
-              <div class="sb-user">{{ currentUser?.username }} ({{ currentUser?.role }})</div>
+        <!-- 主导航项 -->
+        <nav class="rail-nav">
+          <button
+            class="rail-item"
+            :class="{ active: activeTab === 'remote' }"
+            @click="activeTab = 'remote'"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="21"
+              height="21"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+            >
+              <rect
+                x="2"
+                y="3"
+                width="20"
+                height="14"
+                rx="2.5"
+              />
+              <path d="M8 21h8M12 17v4" />
+            </svg>
+            <span>远程控制</span>
+          </button>
+
+          <button
+            class="rail-item"
+            :class="{ active: activeTab === 'devices' }"
+            @click="activeTab = 'devices'"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="21"
+              height="21"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+            >
+              <rect
+                x="3"
+                y="4"
+                width="18"
+                height="6"
+                rx="1.5"
+              />
+              <rect
+                x="3"
+                y="14"
+                width="18"
+                height="6"
+                rx="1.5"
+              />
+              <circle
+                cx="7"
+                cy="7"
+                r="1"
+                fill="currentColor"
+              />
+              <circle
+                cx="7"
+                cy="17"
+                r="1"
+                fill="currentColor"
+              />
+            </svg>
+            <span>设备列表</span>
+          </button>
+
+          <button
+            class="rail-item"
+            :class="{ active: activeTab === 'settings' }"
+            @click="goSettings('server')"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="21"
+              height="21"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+            >
+              <circle
+                cx="12"
+                cy="12"
+                r="3"
+              />
+              <path
+                d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"
+              />
+            </svg>
+            <span>设置</span>
+          </button>
+
+          <button
+            v-if="currentUser?.role === 'admin'"
+            class="rail-item"
+            :class="{ active: activeTab === 'admin' }"
+            @click="activeTab = 'admin'"
+          >
+            <svg
+              viewBox="0 0 24 24"
+              width="21"
+              height="21"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.9"
+            >
+              <path d="M12 2L3 7v6c0 5.25 3.82 10.15 9 11 5.18-.85 9-5.75 9-11V7l-9-5z" />
+            </svg>
+            <span>管理台</span>
+          </button>
+        </nav>
+
+        <div class="rail-foot">
+          <button
+            v-if="currentUser"
+            class="logout-mini"
+            title="退出当前账号"
+            @click="logout"
+          >
+            退出
+          </button>
+        </div>
+      </aside>
+
+      <main class="uu-content">
+        <DashboardView
+          v-if="activeTab === 'remote'"
+          :server-connected="serverConnected"
+          @open-remote="openRemoteSession"
+          @open-mstsc="openMstscTunnel"
+          @go-settings="goSettings"
+          @toast="showToast"
+        />
+        <DeviceListView
+          v-else-if="activeTab === 'devices'"
+          :current-user="currentUser"
+          @open-remote="openRemoteSession"
+          @open-mstsc="openMstscTunnel"
+          @request-login="showAuthModal = true"
+          @go-settings="goSettings"
+          @toast="showToast"
+        />
+        <SettingsView
+          v-else-if="activeTab === 'settings'"
+          :key="settingsSectionKey"
+          :brand-name="brandName"
+          :server-connected="serverConnected"
+          :server-version="serverVersion"
+          :initial-section="settingsSection"
+          @server-saved="bootstrap"
+          @toast="showToast"
+        />
+        <AdminSettingsView
+          v-else-if="activeTab === 'admin'"
+          @open-remote="openRemoteSession"
+          @open-mstsc="openMstscTunnel"
+          @toast="showToast"
+        />
+      </main>
+    </div>
+
+    <!-- 登录 / 注册弹窗 -->
+    <AuthView
+      v-if="showAuthModal"
+      :brand-name="brandName"
+      :allow-register="allowRegister"
+      @close="showAuthModal = false"
+      @authenticated="onAuthenticated"
+      @go-server-settings="
+        showAuthModal = false;
+        goSettings('server');
+      "
+    />
+
+    <!-- 全局 MSTSC (RDP 3389) 加密穿透弹窗 -->
+    <div
+      v-if="mstscModal.visible"
+      class="modal-mask"
+      @click.self="mstscModal.visible = false"
+    >
+      <div class="modal-box">
+        <h3 class="modal-title">Windows MSTSC 原生远程连接</h3>
+        <p class="modal-desc">
+          已为设备 <b class="mono">{{ formatDeviceCode(mstscModal.deviceId) }}</b> 建立专属加密转发端口，享受微软原生 RDP 矢量清晰度与极低延迟。
+        </p>
+
+        <div
+          v-if="mstscModal.loading"
+          style="padding: 22px 0; text-align: center; color: var(--text-3)"
+        >
+          正在分配专属 MSTSC 隧道端口...
+        </div>
+        <div
+          v-else-if="mstscModal.error"
+          style="padding: 12px; border-radius: 8px; background: #fff1f0; color: var(--danger); font-size: 13px"
+        >
+          {{ mstscModal.error }}
+        </div>
+        <template v-else>
+          <div class="rdp-box">
+            <div class="rdp-line">
+              <span>连接地址</span>
+              <b class="mono">{{ mstscModal.address }}</b>
+            </div>
+            <div class="rdp-line">
+              <span>运行命令</span>
+              <code class="mono">{{ mstscModal.mstscCmd }}</code>
             </div>
           </div>
 
-          <nav class="sb-nav">
+          <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 18px">
             <button
-              class="nav-btn"
-              :class="{ active: activeNav === 'dashboard' }"
-              @click="activeNav = 'dashboard'"
+              v-if="isDesktop"
+              class="btn btn-primary"
+              style="flex: 1"
+              @click="launchLocalMstsc"
             >
-              🖥️ 远程控制
+              立即启动本机 mstsc.exe
             </button>
-            <button
-              v-if="currentUser?.role === 'admin'"
-              class="nav-btn"
-              :class="{ active: activeNav === 'admin' }"
-              @click="activeNav = 'admin'"
+            <a
+              :href="mstscModal.downloadUrl"
+              class="btn btn-mstsc"
+              style="flex: 1"
+              download
             >
-              ⚙️ 管理后台
-            </button>
-          </nav>
-
-          <div class="sb-foot">
-            <div class="sb-server mono">{{ serverHostLabel }}</div>
+              下载 .rdp 文件（双击直连）
+            </a>
             <button
-              class="btn btn-sm"
-              style="width: 100%; margin-top: 8px"
-              @click="logout"
+              class="btn"
+              @click="copyCmd"
             >
-              退出登录
+              复制命令
             </button>
           </div>
-        </aside>
+        </template>
 
-        <main class="main-pane">
-          <DashboardView
-            v-if="activeNav === 'dashboard'"
-            @open-remote="openRemoteSession"
-            @toast="showToast"
-          />
-          <AdminSettingsView
-            v-else-if="activeNav === 'admin'"
-            @open-remote="openRemoteSession"
-            @toast="showToast"
-          />
-        </main>
-      </div>
-
-      <!-- 加载中 -->
-      <div
-        v-else
-        class="boot-screen"
-      >
-        <div style="font-size: 14px; color: #94a3b8">{{ bootMessage }}</div>
+        <div style="margin-top: 18px; text-align: right">
+          <button
+            class="btn btn-sm"
+            @click="mstscModal.visible = false"
+          >
+            关闭
+          </button>
+        </div>
       </div>
     </div>
 
-    <!-- 全屏远程会话层 -->
+    <!-- 全屏在线远程桌面会话层 -->
     <RemoteSessionView
       v-if="activeSession"
       :device-id="activeSession.deviceId"
       :password="activeSession.password"
       :open-files="activeSession.openFiles"
       @close="activeSession = null"
+      @switch-mstsc="switchSessionToMstsc"
       @toast="showToast"
     />
 
-    <!-- 轻量全局 Toast -->
+    <!-- 全局轻量提示气泡 -->
     <div
       v-if="toastMsg"
-      class="toast-pill"
+      class="uu-toast"
     >
       {{ toastMsg }}
     </div>
@@ -143,9 +409,10 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import {
   apiRequest,
+  formatDeviceCode,
   getServerBaseUrl,
   getToken,
   setToken,
@@ -156,35 +423,84 @@ import { desktopBridge } from './tauri-bridge';
 import AdminSettingsView from './views/AdminSettingsView.vue';
 import AuthView from './views/AuthView.vue';
 import DashboardView from './views/DashboardView.vue';
+import DeviceListView from './views/DeviceListView.vue';
 import RemoteSessionView from './views/RemoteSessionView.vue';
+import SettingsView from './views/SettingsView.vue';
 import SetupWizard from './views/SetupWizard.vue';
 
 const isDesktop = desktopBridge.isDesktop();
-const stage = ref<'boot' | 'setup' | 'auth' | 'app'>('boot');
-const bootMessage = ref('正在连接服务端...');
 const brandName = ref('UULink 远程');
+const serverVersion = ref('0.2.0');
 const allowRegister = ref(true);
+const serverConnected = ref(false);
+const needSetupWizard = ref(false);
+
 const currentUser = ref<UserInfo | null>(null);
-const activeNav = ref<'dashboard' | 'admin'>('dashboard');
+const showAuthModal = ref(false);
+const activeTab = ref<'remote' | 'devices' | 'settings' | 'admin'>('remote');
+const settingsSection = ref<'server' | 'security' | 'display' | 'about'>('server');
+const settingsSectionKey = ref(0);
+
 const activeSession = ref<{ deviceId: string; password: string; openFiles: boolean } | null>(null);
 const toastMsg = ref('');
 let toastTimer: number | undefined;
 
-const serverHostLabel = computed(() => getServerBaseUrl().replace(/^https?:\/\//, ''));
+const mstscModal = reactive({
+  visible: false,
+  loading: false,
+  error: '',
+  deviceId: '',
+  address: '',
+  mstscCmd: '',
+  downloadUrl: '',
+});
+
+const serverShortLabel = computed(() => {
+  const raw = getServerBaseUrl().replace(/^https?:\/\//, '');
+  return raw.length > 26 ? `${raw.slice(0, 24)}…` : raw;
+});
 
 function showToast(msg: string) {
   toastMsg.value = msg;
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = window.setTimeout(() => {
     toastMsg.value = '';
-  }, 3000);
+  }, 2800);
+}
+
+function goSettings(sec: 'server' | 'security' | 'display' | 'about') {
+  settingsSection.value = sec;
+  settingsSectionKey.value += 1;
+  activeTab.value = 'settings';
+}
+
+function onTitlebarMouseDown(e: MouseEvent) {
+  if (!isDesktop || e.button !== 0) return;
+  const el = e.target as HTMLElement | null;
+  if (el?.closest('button, a, input, select')) return;
+  desktopBridge.startDragging().catch(() => {});
+}
+
+function onTitlebarDblClick(e: MouseEvent) {
+  if (!isDesktop) return;
+  const el = e.target as HTMLElement | null;
+  if (el?.closest('button, a, input, select')) return;
+  desktopBridge.toggleMaximizeWindow().catch(() => {});
+}
+
+function handleUserBoxClick() {
+  if (!currentUser.value) {
+    showAuthModal.value = true;
+  } else {
+    activeTab.value = 'devices';
+  }
 }
 
 async function ensureDesktopHostStarted() {
   if (!isDesktop) return;
   try {
     const info = await desktopBridge.getHostInfo();
-    if (info && !info.agent_running) {
+    if (info) {
       await desktopBridge.startHostAgent({
         serverUrl: getServerBaseUrl(),
         token: getToken(),
@@ -197,222 +513,334 @@ async function ensureDesktopHostStarted() {
 }
 
 async function bootstrap() {
-  stage.value = 'boot';
-  bootMessage.value = `正在探测服务端 ${getServerBaseUrl()} ...`;
   try {
     const st = await apiRequest<SetupStatus>('/api/setup/status');
+    serverConnected.value = true;
     brandName.value = st.brand_name || 'UULink 远程';
+    serverVersion.value = st.version || '0.2.0';
     allowRegister.value = st.allow_register;
     document.title = brandName.value;
 
     if (!st.initialized) {
-      stage.value = 'setup';
+      needSetupWizard.value = true;
       return;
     }
+    needSetupWizard.value = false;
 
     if (getToken()) {
       try {
-        const me = await apiRequest<UserInfo>('/api/auth/me');
-        currentUser.value = me;
-        stage.value = 'app';
-        await ensureDesktopHostStarted();
-        return;
+        currentUser.value = await apiRequest<UserInfo>('/api/auth/me');
       } catch {
         setToken('');
+        currentUser.value = null;
       }
     }
-    stage.value = 'auth';
+    await ensureDesktopHostStarted();
   } catch {
-    // 桌面端连不上默认服务端时，仍切到登录页方便用户填写自己的服务器地址
-    stage.value = 'auth';
+    serverConnected.value = false;
+    needSetupWizard.value = false;
   }
 }
 
 async function onSetupCompleted(payload: { user: UserInfo; brandName: string }) {
+  needSetupWizard.value = false;
+  serverConnected.value = true;
   currentUser.value = payload.user;
   brandName.value = payload.brandName;
-  stage.value = 'app';
-  showToast('服务端初始化完成，欢迎使用！');
+  showToast('服务端初始化成功！');
   await ensureDesktopHostStarted();
 }
 
 async function onAuthenticated(user: UserInfo) {
   currentUser.value = user;
-  stage.value = 'app';
-  showToast(`欢迎回来，${user.username}`);
+  showAuthModal.value = false;
+  showToast(`已登录账号：${user.username}`);
   await ensureDesktopHostStarted();
+}
+
+function logout() {
+  setToken('');
+  currentUser.value = null;
+  if (activeTab.value === 'admin') activeTab.value = 'remote';
+  showToast('已退出登录');
 }
 
 function openRemoteSession(payload: { deviceId: string; password: string; openFiles: boolean }) {
   activeSession.value = payload;
 }
 
-function logout() {
-  setToken('');
-  currentUser.value = null;
-  stage.value = 'auth';
+async function openMstscTunnel(payload: { deviceId: string; password: string }) {
+  mstscModal.visible = true;
+  mstscModal.loading = true;
+  mstscModal.error = '';
+  mstscModal.deviceId = payload.deviceId;
+  try {
+    const publicHost = new URL(getServerBaseUrl()).hostname;
+    const res = await apiRequest(`/api/devices/${encodeURIComponent(payload.deviceId)}/rdp-tunnel`, {
+      method: 'POST',
+      body: JSON.stringify({
+        public_host: publicHost,
+        target_port: 3389,
+        password: payload.password || '',
+      }),
+    });
+    mstscModal.address = res.address;
+    mstscModal.mstscCmd = res.mstsc_cmd;
+    mstscModal.downloadUrl = `${getServerBaseUrl()}${res.rdp_download_url}`;
+  } catch (e: any) {
+    mstscModal.error = e.message || '创建 MSTSC 隧道失败';
+  } finally {
+    mstscModal.loading = false;
+  }
+}
+
+function switchSessionToMstsc(payload: { deviceId: string; password: string }) {
+  activeSession.value = null;
+  openMstscTunnel(payload);
+}
+
+async function launchLocalMstsc() {
+  try {
+    const msg = await desktopBridge.launchMstsc(mstscModal.address);
+    showToast(msg);
+  } catch (e: any) {
+    showToast(e.message || '启动 mstsc.exe 失败');
+  }
+}
+
+function copyCmd() {
+  navigator.clipboard?.writeText(mstscModal.mstscCmd).catch(() => {});
+  showToast('已复制 mstsc 连接命令');
 }
 
 onMounted(bootstrap);
 </script>
 
 <style scoped>
-.app-root {
+.uu-shell {
   width: 100vw;
   height: 100vh;
   display: flex;
   flex-direction: column;
   background: var(--bg-base);
 }
-.desktop-titlebar {
-  height: 36px;
-  background: #0b101c;
+
+.uu-titlebar {
+  height: 38px;
+  background: #ffffff;
   border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-left: 14px;
-  user-select: none;
+  padding-left: 16px;
   flex-shrink: 0;
 }
-.tb-brand {
+.tb-left {
   display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12px;
-  font-weight: 600;
+  gap: 9px;
 }
-.tb-controls {
-  display: flex;
-  height: 100%;
-}
-.tb-btn {
-  width: 44px;
-  height: 100%;
-  border: none;
-  background: transparent;
-  color: #94a3b8;
-  cursor: pointer;
-}
-.tb-btn:hover {
-  background: rgba(148, 163, 184, 0.14);
-  color: #fff;
-}
-.tb-btn.close:hover {
-  background: #ef4444;
-}
-.app-body {
-  flex: 1;
-  min-height: 0;
-  width: 100%;
-}
-.workspace {
-  display: flex;
-  width: 100%;
-  height: 100%;
-}
-.sidebar {
-  width: 210px;
-  min-width: 210px;
-  background: var(--bg-sidebar);
-  border-right: 1px solid var(--border);
-  padding: 18px 14px;
-  display: flex;
-  flex-direction: column;
-}
-.sb-brand {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px;
-  border-radius: 12px;
-  background: rgba(255, 255, 255, 0.03);
-  border: 1px solid var(--border);
-  margin-bottom: 18px;
-}
-.sb-logo {
-  width: 36px;
-  height: 36px;
-  border-radius: 10px;
-  background: linear-gradient(135deg, #3b82f6, #06b6d4);
+.uu-logo {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: linear-gradient(135deg, #00b96b, #00c2a8);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-weight: 800;
-  font-size: 14px;
 }
-.sb-name {
+.uu-brand-text {
   font-size: 13px;
   font-weight: 700;
+  color: var(--text-1);
 }
-.sb-user {
-  font-size: 11px;
-  color: #64748b;
-  margin-top: 2px;
-}
-.sb-nav {
+.tb-right {
   display: flex;
-  flex-direction: column;
-  gap: 6px;
-  flex: 1;
+  align-items: center;
+  height: 100%;
+  gap: 4px;
 }
-.nav-btn {
-  height: 40px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid transparent;
+.server-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 10px;
+  margin-right: 6px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  color: var(--text-2);
+  font-size: 11px;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.server-pill:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+.win-ctrl {
+  width: 42px;
+  height: 100%;
+  border: none;
   background: transparent;
-  color: #94a3b8;
-  font-size: 13px;
-  font-weight: 500;
-  text-align: left;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
   cursor: pointer;
 }
-.nav-btn:hover {
-  background: rgba(148, 163, 184, 0.08);
-  color: #f8fafc;
+.win-ctrl:hover {
+  background: #eff1f5;
+  color: var(--text-1);
 }
-.nav-btn.active {
-  background: rgba(59, 130, 246, 0.18);
-  border-color: rgba(59, 130, 246, 0.35);
-  color: #60a5fa;
-  font-weight: 600;
+.win-ctrl.close:hover {
+  background: #f53f3f;
+  color: #fff;
 }
-.sb-foot {
-  padding-top: 12px;
-  border-top: 1px solid var(--border);
+
+.uu-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
 }
-.sb-server {
+
+.uu-rail {
+  width: 82px;
+  min-width: 82px;
+  background: var(--bg-side);
+  border-right: 1px solid var(--border);
+  padding: 16px 8px 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.user-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 18px;
+  cursor: pointer;
+}
+.avatar {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  background: #eef1f6;
+  color: var(--text-2);
+  font-size: 14px;
+  font-weight: 700;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: all 0.15s ease;
+}
+.avatar.logged {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1.5px solid var(--primary);
+}
+.user-box:hover .avatar {
+  transform: scale(1.04);
+}
+.u-name {
   font-size: 11px;
-  color: #64748b;
+  color: var(--text-2);
+  max-width: 68px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.main-pane {
+
+.rail-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  flex: 1;
+}
+.rail-item {
+  width: 100%;
+  padding: 10px 4px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-2);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.rail-item:hover {
+  background: var(--bg-soft);
+  color: var(--text-1);
+}
+.rail-item.active {
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+.rail-foot {
+  padding-top: 8px;
+}
+.logout-mini {
+  border: none;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 11px;
+  cursor: pointer;
+}
+.logout-mini:hover {
+  color: var(--danger);
+}
+
+.uu-content {
   flex: 1;
   min-width: 0;
   height: 100%;
 }
-.boot-screen {
-  width: 100%;
-  height: 100%;
+
+.rdp-box {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.rdp-line {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: space-between;
+  font-size: 13px;
 }
-.toast-pill {
+.rdp-line span {
+  color: var(--text-3);
+}
+.rdp-line code {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--mstsc-soft);
+  color: var(--mstsc);
+}
+
+.uu-toast {
   position: fixed;
   bottom: 24px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 3000;
-  padding: 9px 18px;
+  padding: 9px 20px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.94);
-  border: 1px solid rgba(59, 130, 246, 0.45);
-  color: #f8fafc;
+  background: #1d2129;
+  color: #fff;
   font-size: 13px;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 }
 </style>

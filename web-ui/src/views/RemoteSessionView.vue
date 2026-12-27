@@ -3,45 +3,41 @@
     ref="rootRef"
     class="session-root"
   >
-    <!-- UU 远程风格顶部居中毛玻璃悬浮 HUD -->
-    <div
-      class="hud-wrap"
-      :class="{ collapsed: hudCollapsed }"
-    >
+    <!-- UU 远程同款顶部居中半透明磨砂胶囊控制栏 -->
+    <div class="hud-wrap">
       <div
         v-if="hudCollapsed"
-        class="hud-handle"
+        class="hud-mini"
         @click="hudCollapsed = false"
       >
         <span
-          class="dot"
+          class="sig-dot"
           :style="{ background: rttColor }"
         ></span>
         <span class="mono">{{ rttMs }}ms · {{ fps }}FPS</span>
-        <span>展开工具栏 ▾</span>
+        <span>展开控制栏 ▾</span>
       </div>
 
       <div
         v-else
         class="hud-bar"
       >
-        <div class="hud-metric">
+        <div class="hud-stat">
           <span
-            class="dot"
+            class="sig-dot"
             :style="{ background: rttColor }"
           ></span>
           <span class="mono">{{ rttMs }}ms</span>
-          <span class="sep">|</span>
+          <i>|</i>
           <span class="mono">{{ fps }} FPS</span>
-          <span class="sep">|</span>
+          <i>|</i>
           <span class="mono">{{ canvasW }}×{{ canvasH }}</span>
         </div>
 
-        <!-- 多屏切换 -->
         <select
           v-if="monitors.length > 1"
           v-model.number="currentMonitor"
-          class="hud-select"
+          class="hud-sel"
           @change="pushQualityConfig"
         >
           <option
@@ -49,109 +45,114 @@
             :key="m.id"
             :value="m.id"
           >
-            🖥️ {{ m.name }} ({{ m.width }}×{{ m.height }})
+            {{ m.name }} ({{ m.width }}×{{ m.height }})
           </option>
         </select>
 
-        <!-- 画质档位（对标 UU 远程：办公真彩/4K超清/144Hz极速/弱网） -->
         <select
           v-model="qualityPreset"
-          class="hud-select"
+          class="hud-sel"
           @change="applyPreset"
         >
-          <option value="office444">🎨 办公真彩 4:4:4 (60fps)</option>
-          <option value="uhd4k">✨ 4K 超清原画 (60fps)</option>
-          <option value="esports144">⚡ 极速高刷 (120/144fps)</option>
-          <option value="eco">📶 弱网省流 (30fps)</option>
+          <option value="office444">办公真彩 4:4:4</option>
+          <option value="uhd4k">4K 原画超清</option>
+          <option value="esports144">144Hz 极速高刷</option>
+          <option value="eco">弱网流畅</option>
         </select>
 
         <button
-          class="hud-btn"
-          :class="{ active: privacyOn }"
-          title="隐私屏：隐藏被控主机物理显示器防窥"
+          class="hud-action"
+          :class="{ on: privacyOn }"
           @click="togglePrivacy"
         >
-          🕶️ {{ privacyOn ? '隐私屏开' : '隐私屏' }}
+          {{ privacyOn ? '隐私屏已开' : '隐私屏' }}
         </button>
 
         <button
-          class="hud-btn"
-          :class="{ active: showFiles }"
+          class="hud-action"
+          :class="{ on: showFiles }"
           @click="toggleFilesDrawer"
         >
-          📁 文件
+          文件传输
         </button>
 
         <button
-          class="hud-btn"
+          class="hud-action"
           @click="syncClipboard"
         >
-          📋 剪贴板
+          同步剪贴板
         </button>
 
         <button
-          class="hud-btn"
+          class="hud-action"
+          :class="{ on: showShortcuts }"
           @click="showShortcuts = !showShortcuts"
         >
-          ⌨️ 组合键
+          快捷键
         </button>
 
         <button
-          class="hud-btn"
+          class="hud-action mstsc"
+          @click="emit('switch-mstsc', { deviceId, password })"
+        >
+          转 MSTSC
+        </button>
+
+        <button
+          class="hud-action"
           @click="toggleFullscreen"
         >
-          {{ isFullscreen ? '退出全屏' : '⛶ 全屏' }}
+          {{ isFullscreen ? '退出全屏' : '全屏' }}
         </button>
 
         <button
-          class="hud-btn"
-          title="收起悬浮栏"
+          class="hud-action"
+          title="收起控制栏"
           @click="hudCollapsed = true"
         >
           ▴
         </button>
 
         <button
-          class="hud-btn danger"
+          class="hud-action quit"
           @click="emit('close')"
         >
-          断开
+          结束远控
         </button>
       </div>
 
-      <!-- 快捷组合键弹出条 -->
       <div
         v-if="showShortcuts && !hudCollapsed"
-        class="shortcut-pop"
+        class="shortcut-bar"
       >
         <button
-          class="hud-btn"
+          class="hud-action"
           @click="sendCombo(['Control', 'Shift', 'Escape'])"
         >
-          Ctrl+Shift+Esc (任务管理器)
+          任务管理器
         </button>
         <button
-          class="hud-btn"
+          class="hud-action"
           @click="sendCombo(['Alt', 'Tab'])"
         >
-          Alt+Tab (切窗口)
+          切换窗口 (Alt+Tab)
         </button>
         <button
-          class="hud-btn"
+          class="hud-action"
           @click="sendCombo(['Meta', 'd'])"
         >
-          Win+D (显示桌面)
+          显示桌面 (Win+D)
         </button>
         <button
-          class="hud-btn"
+          class="hud-action"
           @click="sendCombo(['Meta', 'l'])"
         >
-          Win+L (锁屏)
+          锁定电脑 (Win+L)
         </button>
       </div>
     </div>
 
-    <!-- 远程高速渲染画布 -->
+    <!-- 远程桌面画布 -->
     <div class="stage">
       <canvas
         ref="canvasRef"
@@ -170,25 +171,25 @@
         v-if="connecting || statusText"
         class="overlay-msg"
       >
-        <div class="spinner"></div>
-        <div>{{ statusText || '正在建立低延迟加密远程通道...' }}</div>
+        <div class="uu-spinner"></div>
+        <div class="ov-title">{{ statusText || '正在建立加密低延迟通道...' }}</div>
         <button
-          class="btn btn-sm"
-          style="margin-top: 12px"
+          class="hud-action"
+          style="margin-top: 10px; padding: 0 18px; height: 32px"
           @click="emit('close')"
         >
-          返回设备列表
+          返回主界面
         </button>
       </div>
     </div>
 
-    <!-- 跨端文件传输侧滑抽屉 -->
+    <!-- 远程文件传输抽屉 -->
     <aside
       v-if="showFiles"
       class="file-drawer"
     >
-      <div class="drawer-head">
-        <strong>📁 跨端文件传输</strong>
+      <div class="fd-head">
+        <strong>跨端文件传输</strong>
         <button
           class="btn btn-sm"
           @click="showFiles = false"
@@ -196,7 +197,7 @@
           关闭
         </button>
       </div>
-      <div class="drawer-path">
+      <div class="fd-bar">
         <input
           v-model="remoteDir"
           class="input"
@@ -205,12 +206,16 @@
         />
         <button
           class="btn btn-sm"
+          style="height: 32px"
           @click="requestFileList(remoteDir)"
         >
-          进入
+          前往
         </button>
-        <label class="btn btn-primary btn-sm">
-          上传
+        <label
+          class="btn btn-primary btn-sm"
+          style="height: 32px"
+        >
+          上传文件
           <input
             type="file"
             style="display: none"
@@ -218,27 +223,21 @@
           />
         </label>
       </div>
-      <div class="file-list">
+      <div class="fd-list">
         <div
           v-for="f in fileItems"
           :key="f.path"
-          class="file-row"
+          class="fd-row"
+          @click="f.is_dir ? requestFileList(f.path) : downloadRemoteFile(f.path)"
         >
-          <span
-            class="f-name"
-            @click="f.is_dir ? requestFileList(f.path) : downloadRemoteFile(f.path)"
-          >
-            {{ f.is_dir ? '📂' : '📄' }} {{ f.name }}
-          </span>
-          <span class="f-size mono">
-            {{ f.is_dir ? '目录' : formatBytes(f.size) }}
-          </span>
+          <span class="fd-name">{{ f.is_dir ? '📁' : '📄' }} {{ f.name }}</span>
+          <span class="fd-size mono">{{ f.is_dir ? '目录' : formatBytes(f.size) }}</span>
         </div>
         <div
           v-if="!fileItems.length"
-          style="padding: 20px; text-align: center; color: #64748b; font-size: 12px"
+          class="fd-empty"
         >
-          点击「进入」加载远程主机目录
+          点击「前往」读取被控电脑桌面与磁盘文件
         </div>
       </div>
     </aside>
@@ -247,7 +246,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { getToken, getWsBaseUrl } from '../api';
+import { getToken, getWsBaseUrl, LS_DEFAULT_PRESET } from '../api';
 
 const props = defineProps<{
   deviceId: string;
@@ -257,6 +256,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'switch-mstsc', payload: { deviceId: string; password: string }): void;
   (e: 'toast', msg: string): void;
 }>();
 
@@ -276,7 +276,7 @@ interface RemoteFileItem {
 const rootRef = ref<HTMLElement | null>(null);
 const canvasRef = ref<HTMLCanvasElement | null>(null);
 const connecting = ref(true);
-const statusText = ref('正在连接远程主机...');
+const statusText = ref('正在连接目标设备...');
 const hudCollapsed = ref(false);
 const showShortcuts = ref(false);
 const showFiles = ref(Boolean(props.openFiles));
@@ -285,7 +285,7 @@ const privacyOn = ref(false);
 
 const monitors = ref<MonitorItem[]>([]);
 const currentMonitor = ref(0);
-const qualityPreset = ref('office444');
+const qualityPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
 const rttMs = ref(0);
 const fps = ref(0);
 const canvasW = ref(1920);
@@ -302,10 +302,10 @@ let lastMoveTs = 0;
 let rendering = false;
 
 const rttColor = computed(() => {
-  if (rttMs.value <= 0) return '#64748b';
-  if (rttMs.value < 40) return '#22c55e';
+  if (rttMs.value <= 0) return '#94a3b8';
+  if (rttMs.value < 45) return '#00d67a';
   if (rttMs.value < 100) return '#f59e0b';
-  return '#ef4444';
+  return '#f53f3f';
 });
 
 function sendJson(obj: Record<string, unknown>) {
@@ -367,7 +367,7 @@ function sendCombo(keys: string[]) {
 
 function applyPreset() {
   pushQualityConfig();
-  emit('toast', '画质与帧率策略已实时下发');
+  emit('toast', '已切换实时画质与帧率');
 }
 
 function pushQualityConfig() {
@@ -390,7 +390,7 @@ function pushQualityConfig() {
 function togglePrivacy() {
   privacyOn.value = !privacyOn.value;
   sendJson({ type: 'privacy_screen', enabled: privacyOn.value });
-  emit('toast', privacyOn.value ? '已请求开启被控端隐私屏' : '已关闭被控端隐私屏');
+  emit('toast', privacyOn.value ? '已开启被控端隐私屏' : '已关闭被控端隐私屏');
 }
 
 async function syncClipboard() {
@@ -398,7 +398,7 @@ async function syncClipboard() {
     const text = await navigator.clipboard.readText();
     if (text) {
       sendJson({ type: 'clipboard_set', text });
-      emit('toast', '已将本地剪贴板发送到远程主机');
+      emit('toast', '本地剪贴板已同步到远程主机');
     } else {
       sendJson({ type: 'clipboard_get' });
     }
@@ -421,7 +421,7 @@ function requestFileList(dir: string) {
 
 function downloadRemoteFile(path: string) {
   sendJson({ type: 'file_download', path });
-  emit('toast', '正在从远程主机拉取文件...');
+  emit('toast', '正在下载远程文件...');
 }
 
 function handleUploadFile(e: Event) {
@@ -519,7 +519,7 @@ onMounted(() => {
         rttMs.value = Math.max(1, Date.now() - Number(msg.ts || Date.now()));
       } else if (msg.type === 'session_ready') {
         monitors.value = msg.monitors || [];
-        statusText.value = '已握手，等待远程画面首帧...';
+        statusText.value = '握手成功，正在加载远程桌面画面...';
         pushQualityConfig();
         if (props.openFiles) requestFileList('.');
       } else if (msg.type === 'monitors') {
@@ -528,7 +528,7 @@ onMounted(() => {
         remoteDir.value = msg.path || remoteDir.value;
         fileItems.value = msg.items || [];
       } else if (msg.type === 'file_upload_res') {
-        emit('toast', msg.ok ? '文件上传成功' : `上传失败: ${msg.error}`);
+        emit('toast', msg.ok ? '文件上传完成' : `上传失败: ${msg.error}`);
         requestFileList(remoteDir.value);
       } else if (msg.type === 'file_download_res') {
         if (msg.ok && msg.content_base64) {
@@ -546,9 +546,9 @@ onMounted(() => {
         }
       } else if (msg.type === 'clipboard_data' && msg.text) {
         navigator.clipboard?.writeText(msg.text).catch(() => {});
-        emit('toast', '已拉取远程剪贴板到本地');
+        emit('toast', '已获取远程主机剪贴板');
       } else if (msg.type === 'error' || msg.type === 'host_offline') {
-        statusText.value = msg.message || '远程主机已断开连接';
+        statusText.value = msg.message || '远程设备已离线';
         connecting.value = true;
       }
     } catch {
@@ -557,7 +557,7 @@ onMounted(() => {
   };
 
   ws.onerror = () => {
-    statusText.value = '连接中断，请检查网络或服务器状态';
+    statusText.value = '无法连接服务器，请检查「设置 - 服务器设置」';
     connecting.value = true;
   };
 });
@@ -574,7 +574,7 @@ onUnmounted(() => {
   position: fixed;
   inset: 0;
   z-index: 1500;
-  background: #04070e;
+  background: #0d1017;
   display: flex;
   flex-direction: column;
 }
@@ -589,68 +589,85 @@ onUnmounted(() => {
   align-items: center;
   gap: 8px;
 }
-.hud-handle,
+.hud-mini,
 .hud-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   padding: 5px 12px;
   border-radius: 999px;
-  background: rgba(15, 23, 42, 0.86);
+  background: rgba(20, 25, 35, 0.88);
   backdrop-filter: blur(16px);
-  border: 1px solid rgba(148, 163, 184, 0.25);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  color: #f1f5f9;
   font-size: 12px;
-  color: #e2e8f0;
 }
-.hud-handle {
+.hud-mini {
   cursor: pointer;
 }
-.hud-metric {
+.hud-stat {
   display: flex;
   align-items: center;
   gap: 6px;
   padding-right: 6px;
 }
-.sep {
-  color: #475569;
+.hud-stat i {
+  font-style: normal;
+  color: rgba(255, 255, 255, 0.22);
 }
-.hud-select {
+.sig-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.hud-sel {
   height: 26px;
   border-radius: 999px;
-  background: rgba(30, 41, 59, 0.9);
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  color: #f1f5f9;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.15);
+  color: #fff;
   font-size: 11px;
-  padding: 0 8px;
+  padding: 0 10px;
   outline: none;
 }
-.hud-btn {
+.hud-sel option {
+  background: #1a202c;
+  color: #fff;
+}
+.hud-action {
   height: 26px;
-  padding: 0 10px;
+  padding: 0 11px;
   border-radius: 999px;
   border: none;
-  background: rgba(51, 65, 85, 0.6);
+  background: rgba(255, 255, 255, 0.1);
   color: #f1f5f9;
   font-size: 11px;
   cursor: pointer;
+  transition: all 0.15s ease;
 }
-.hud-btn:hover {
-  background: rgba(59, 130, 246, 0.5);
+.hud-action:hover {
+  background: rgba(255, 255, 255, 0.2);
 }
-.hud-btn.active {
-  background: #3b82f6;
+.hud-action.on {
+  background: #00b96b;
+  color: #fff;
 }
-.hud-btn.danger {
-  background: rgba(239, 68, 68, 0.85);
+.hud-action.mstsc {
+  background: rgba(47, 107, 255, 0.85);
+  color: #fff;
 }
-.shortcut-pop {
+.hud-action.quit {
+  background: #f53f3f;
+  color: #fff;
+}
+.shortcut-bar {
   display: flex;
   gap: 6px;
-  padding: 8px 10px;
+  padding: 7px 10px;
   border-radius: 12px;
-  background: rgba(15, 23, 42, 0.94);
-  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: rgba(20, 25, 35, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.14);
 }
 .stage {
   flex: 1;
@@ -667,86 +684,95 @@ onUnmounted(() => {
   max-height: 100%;
   object-fit: contain;
   outline: none;
-  cursor: default;
 }
 .overlay-msg {
   position: absolute;
   inset: 0;
-  background: rgba(4, 7, 14, 0.86);
+  background: rgba(13, 16, 23, 0.9);
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 10px;
-  color: #cbd5e1;
+  gap: 12px;
+  color: #e2e8f0;
+}
+.ov-title {
   font-size: 14px;
 }
-.spinner {
+.uu-spinner {
   width: 34px;
   height: 34px;
   border-radius: 50%;
-  border: 3px solid rgba(59, 130, 246, 0.25);
-  border-top-color: #3b82f6;
-  animation: spin 0.8s linear infinite;
+  border: 3px solid rgba(0, 185, 107, 0.22);
+  border-top-color: #00b96b;
+  animation: spin 0.75s linear infinite;
 }
 @keyframes spin {
   to {
     transform: rotate(360deg);
   }
 }
+
 .file-drawer {
   position: fixed;
-  top: 60px;
+  top: 58px;
   right: 16px;
   bottom: 16px;
   width: 360px;
   max-width: 92vw;
   z-index: 1650;
-  background: rgba(16, 23, 39, 0.96);
-  backdrop-filter: blur(18px);
-  border: 1px solid rgba(148, 163, 184, 0.22);
+  background: #fff;
+  color: var(--text-1);
   border-radius: 14px;
-  padding: 14px;
+  padding: 16px;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
-.drawer-head,
-.drawer-path {
+.fd-head,
+.fd-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
 }
-.file-list {
+.fd-list {
   flex: 1;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 4px;
 }
-.file-row {
+.fd-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 7px 10px;
+  padding: 8px 10px;
   border-radius: 8px;
-  background: rgba(9, 13, 22, 0.55);
+  background: var(--bg-soft);
   font-size: 12px;
-}
-.f-name {
   cursor: pointer;
+}
+.fd-row:hover {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+.fd-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   flex: 1;
 }
-.f-name:hover {
-  color: #60a5fa;
-}
-.f-size {
-  color: #64748b;
+.fd-size {
+  color: var(--text-3);
   font-size: 11px;
   margin-left: 8px;
+}
+.fd-empty {
+  padding: 24px 12px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12px;
 }
 </style>

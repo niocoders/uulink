@@ -1,37 +1,41 @@
 <template>
-  <div class="auth-bg">
-    <div class="auth-card">
-      <div class="brand-row">
-        <div class="logo">UU</div>
-        <div>
-          <h2>{{ brandName }}</h2>
-          <p>超低延迟远程控制 · Web 在线直连 + Windows MSTSC 双模</p>
+  <div
+    class="modal-mask"
+    @click.self="emit('close')"
+  >
+    <div class="modal-box auth-modal">
+      <div class="am-head">
+        <div class="am-brand">
+          <div class="am-logo">
+            <svg
+              viewBox="0 0 24 24"
+              width="22"
+              height="22"
+              fill="none"
+              stroke="#fff"
+              stroke-width="2.4"
+              stroke-linecap="round"
+            >
+              <path d="M5 7v5a4 4 0 0 0 8 0V7" />
+              <path d="M13 7v5a4 4 0 0 0 6 3.46V7" />
+            </svg>
+          </div>
+          <div>
+            <div class="am-title">{{ brandName }}</div>
+            <div class="am-sub">登录账号后自动同步多端设备列表并支持免密直连</div>
+          </div>
         </div>
-      </div>
-
-      <div
-        v-if="showServerInput || isDesktop"
-        class="server-box"
-      >
-        <label>自建服务端地址</label>
-        <div style="display: flex; gap: 8px">
-          <input
-            v-model="serverUrl"
-            class="input"
-            placeholder="http://你的服务器IP:9527"
-          />
-          <button
-            class="btn"
-            @click="applyServerUrl"
-          >
-            连接
-          </button>
-        </div>
-      </div>
-
-      <div class="auth-tabs">
         <button
-          class="a-tab"
+          class="close-x"
+          @click="emit('close')"
+        >
+          ✕
+        </button>
+      </div>
+
+      <div class="am-tabs">
+        <button
+          class="am-tab"
           :class="{ active: tab === 'login' }"
           @click="tab = 'login'"
         >
@@ -39,7 +43,7 @@
         </button>
         <button
           v-if="allowRegister"
-          class="a-tab"
+          class="am-tab"
           :class="{ active: tab === 'register' }"
           @click="tab = 'register'"
         >
@@ -47,59 +51,60 @@
         </button>
       </div>
 
-      <div class="fields">
-        <input
-          v-model="username"
-          class="input"
-          placeholder="请输入用户名"
-          @keyup.enter="submit"
-        />
-        <input
-          v-model="password"
-          type="password"
-          class="input"
-          placeholder="请输入密码"
-          @keyup.enter="submit"
-        />
+      <div class="am-form">
+        <div>
+          <label class="field-label">用户名</label>
+          <input
+            v-model="username"
+            class="input"
+            placeholder="请输入账号名"
+            @keyup.enter="submit"
+          />
+        </div>
+        <div>
+          <label class="field-label">登录密码</label>
+          <input
+            v-model="password"
+            type="password"
+            class="input"
+            placeholder="请输入密码"
+            @keyup.enter="submit"
+          />
+        </div>
       </div>
 
       <div
         v-if="err"
-        class="err"
+        class="am-err"
       >
         {{ err }}
       </div>
 
       <button
-        class="btn btn-primary"
-        style="width: 100%; height: 42px; margin-top: 16px"
+        class="btn btn-primary btn-lg"
+        style="width: 100%; margin-top: 18px"
         :disabled="busy"
         @click="submit"
       >
-        {{ busy ? '请稍候...' : tab === 'login' ? '立即登录' : '创建账号并登录' }}
+        {{ busy ? '正在验证...' : tab === 'login' ? '登 录' : '注册并登录' }}
       </button>
 
-      <div
-        v-if="!isDesktop"
-        class="foot-link"
-        @click="showServerInput = !showServerInput"
-      >
-        {{ showServerInput ? '隐藏服务器地址设置' : '切换连接的自建服务器' }}
+      <div class="am-foot">
+        <span>当前服务器：{{ serverLabel }}</span>
+        <a
+          href="javascript:;"
+          @click="emit('go-server-settings')"
+        >
+          修改服务器地址 →
+        </a>
       </div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref } from 'vue';
-import {
-  apiRequest,
-  getServerBaseUrl,
-  setServerBaseUrl,
-  setToken,
-  type UserInfo,
-} from '../api';
-import { desktopBridge } from '../tauri-bridge';
+import { computed, ref } from 'vue';
+import { apiRequest, getServerBaseUrl, setToken, type UserInfo } from '../api';
 
 const props = defineProps<{
   brandName: string;
@@ -107,23 +112,18 @@ const props = defineProps<{
 }>();
 
 const emit = defineEmits<{
+  (e: 'close'): void;
   (e: 'authenticated', user: UserInfo): void;
-  (e: 'server-changed'): void;
+  (e: 'go-server-settings'): void;
 }>();
 
-const isDesktop = desktopBridge.isDesktop();
-const showServerInput = ref(false);
-const serverUrl = ref(getServerBaseUrl());
 const tab = ref<'login' | 'register'>('login');
 const username = ref('');
 const password = ref('');
 const busy = ref(false);
 const err = ref('');
 
-function applyServerUrl() {
-  setServerBaseUrl(serverUrl.value);
-  emit('server-changed');
-}
+const serverLabel = computed(() => getServerBaseUrl().replace(/^https?:\/\//, ''));
 
 async function submit() {
   err.value = '';
@@ -131,13 +131,10 @@ async function submit() {
     err.value = '请输入用户名和密码';
     return;
   }
-  if (isDesktop) {
-    setServerBaseUrl(serverUrl.value);
-  }
   busy.value = true;
   try {
-    const endpoint = tab.value === 'login' ? '/api/auth/login' : '/api/auth/register';
-    const res = await apiRequest(endpoint, {
+    const ep = tab.value === 'login' ? '/api/auth/login' : '/api/auth/register';
+    const res = await apiRequest(ep, {
       method: 'POST',
       body: JSON.stringify({
         username: username.value.trim(),
@@ -147,7 +144,7 @@ async function submit() {
     setToken(res.token);
     emit('authenticated', res.user);
   } catch (e: any) {
-    err.value = e.message || '操作失败';
+    err.value = e.message || '登录失败';
   } finally {
     busy.value = false;
   }
@@ -157,103 +154,107 @@ void props;
 </script>
 
 <style scoped>
-.auth-bg {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: radial-gradient(circle at 80% 15%, rgba(59, 130, 246, 0.16), transparent 45%),
-    #090d16;
+.auth-modal {
+  width: 410px;
 }
-.auth-card {
-  width: 420px;
-  max-width: 100%;
-  background: #121a2b;
-  border: 1px solid rgba(148, 163, 184, 0.2);
-  border-radius: 18px;
-  padding: 28px;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
-}
-.brand-row {
+.am-head {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  justify-content: space-between;
   gap: 12px;
   margin-bottom: 20px;
 }
-.logo {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: linear-gradient(135deg, #3b82f6, #06b6d4);
+.am-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.am-logo {
+  width: 42px;
+  height: 42px;
+  border-radius: 11px;
+  background: linear-gradient(135deg, #00b96b, #00c2a8);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-weight: 800;
-  color: #fff;
+  flex-shrink: 0;
+  box-shadow: 0 6px 16px rgba(0, 185, 107, 0.25);
 }
-.brand-row h2 {
-  margin: 0;
-  font-size: 18px;
+.am-title {
+  font-size: 17px;
+  font-weight: 700;
+  color: var(--text-1);
 }
-.brand-row p {
-  margin: 4px 0 0;
+.am-sub {
   font-size: 12px;
-  color: #94a3b8;
+  color: var(--text-3);
+  margin-top: 2px;
 }
-.server-box {
-  margin-bottom: 16px;
-  padding: 12px;
-  border-radius: 12px;
-  background: rgba(9, 13, 22, 0.65);
-  border: 1px solid var(--border);
-}
-.server-box label {
-  display: block;
-  font-size: 11px;
-  color: #94a3b8;
-  margin-bottom: 6px;
-}
-.auth-tabs {
-  display: flex;
-  gap: 8px;
-  margin-bottom: 16px;
-}
-.a-tab {
-  flex: 1;
-  height: 36px;
-  border-radius: 9px;
-  border: 1px solid var(--border);
+.close-x {
+  border: none;
   background: transparent;
-  color: #94a3b8;
-  font-size: 13px;
-  font-weight: 600;
+  color: var(--text-3);
+  font-size: 16px;
   cursor: pointer;
+  padding: 4px;
 }
-.a-tab.active {
-  background: rgba(59, 130, 246, 0.16);
-  border-color: #3b82f6;
-  color: #f8fafc;
+.close-x:hover {
+  color: var(--text-1);
 }
-.fields {
+.am-tabs {
+  display: flex;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-input);
+  margin-bottom: 16px;
+}
+.am-tab {
+  flex: 1;
+  height: 32px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+.am-tab.active {
+  background: #fff;
+  color: var(--primary);
+  font-weight: 600;
+  box-shadow: 0 1px 4px rgba(16, 24, 40, 0.08);
+}
+.am-form {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
 }
-.err {
+.am-err {
   margin-top: 12px;
-  color: #fca5a5;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #fff1f0;
+  color: var(--danger);
   font-size: 12px;
 }
-.foot-link {
-  margin-top: 14px;
-  text-align: center;
+.am-foot {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   font-size: 12px;
-  color: #64748b;
-  cursor: pointer;
+  color: var(--text-3);
 }
-.foot-link:hover {
-  color: #60a5fa;
+.am-foot a {
+  color: var(--primary);
+  text-decoration: none;
+  font-weight: 500;
+}
+.am-foot a:hover {
+  text-decoration: underline;
 }
 </style>

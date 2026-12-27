@@ -1,510 +1,653 @@
 <template>
-  <div class="dash-wrap">
-    <!-- 顶部本机被控状态卡（桌面端专属） -->
-    <section
-      v-if="hostInfo"
-      class="card host-card"
-    >
-      <div class="host-top">
-        <div class="host-title">
-          <span class="dot dot-green"></span>
-          <span>本机已被托管（{{ hostInfo.hostname }} · {{ hostInfo.os }}）</span>
-          <span class="badge badge-blue">{{ hostInfo.monitors.length || 1 }} 块屏幕</span>
-          <span
-            v-if="hostInfo.rdp_enabled"
-            class="badge badge-online"
-          >
-            Windows RDP 3389 已就绪
-          </span>
-          <button
-            v-else-if="hostInfo.os.toLowerCase().includes('win')"
-            class="btn btn-sm"
-            @click="handleEnableRdp"
-          >
-            🪟 一键开启本机 MSTSC (3389)
-          </button>
-        </div>
-        <div class="host-controls">
-          <button
-            class="btn btn-sm"
-            @click="togglePrivacy"
-          >
-            {{ hostInfo.privacy_active ? '👁️ 关闭隐私屏' : '🕶️ 测试隐私屏' }}
-          </button>
-          <button
-            class="btn btn-sm"
-            :class="{ 'btn-danger': hostInfo.agent_running }"
-            @click="toggleAgent"
-          >
-            {{ hostInfo.agent_running ? '暂停被控服务' : '启动被控服务' }}
-          </button>
-        </div>
-      </div>
-
-      <div class="host-grid">
-        <div class="code-box">
-          <div class="c-label">本机设备代码</div>
-          <div class="c-row">
-            <span class="c-val mono">{{ formatCode(hostInfo.device_id) }}</span>
-            <button
-              class="btn btn-sm"
-              @click="copyText(hostInfo.device_id, '设备代码已复制')"
-            >
-              复制
-            </button>
-          </div>
-        </div>
-        <div class="code-box">
-          <div class="c-label">无人值守访问密码</div>
-          <div class="c-row">
-            <span class="c-val mono">{{ hidePwd ? '••••••••' : hostInfo.access_password }}</span>
-            <button
-              class="btn btn-sm"
-              @click="hidePwd = !hidePwd"
-            >
-              {{ hidePwd ? '显示' : '隐藏' }}
-            </button>
-            <button
-              class="btn btn-sm"
-              @click="promptUpdatePwd"
-            >
-              修改
-            </button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- 快速远程连接栏（支持网页在线直连 + MSTSC 双模） -->
-    <section class="card quick-card">
-      <div class="q-head">
-        <div>
-          <h3>快速远程控制</h3>
-          <p>输入任意在线设备代码，支持浏览器内直接控制或转 Windows 原生 MSTSC 极速连接</p>
-        </div>
-      </div>
-      <div class="q-row">
-        <input
-          v-model="quickId"
-          class="input mono"
-          style="flex: 1.4; font-size: 16px; letter-spacing: 1px"
-          placeholder="请输入 8 位设备代码"
-          @keyup.enter="startQuickWeb"
-        />
-        <input
-          v-model="quickPwd"
-          type="password"
-          class="input"
-          style="flex: 1"
-          placeholder="访问密码（本人设备可留空）"
-          @keyup.enter="startQuickWeb"
-        />
-        <button
-          class="btn btn-primary"
-          :disabled="!quickId.trim()"
-          @click="startQuickWeb"
-        >
-          🌐 网页在线连接
-        </button>
-        <button
-          class="btn btn-mstsc"
-          :disabled="!quickId.trim()"
-          @click="openMstscModal(quickId.trim())"
-        >
-          🪟 MSTSC 连接
-        </button>
-      </div>
-    </section>
-
-    <!-- 我的设备列表（UU 远程卡片风格） -->
-    <section class="devices-section">
-      <div class="sec-bar">
-        <div class="sec-left">
-          <h3>我的设备</h3>
-          <span class="badge badge-online">{{ onlineCount }} 台在线</span>
-          <span class="badge badge-offline">共 {{ devices.length }} 台</span>
-        </div>
-        <div class="sec-right">
-          <input
-            v-model="keyword"
-            class="input"
-            style="width: 220px; height: 34px"
-            placeholder="搜索设备名 / 备注 / 代码..."
-          />
-          <button
-            class="btn btn-sm"
-            @click="loadDevices"
-          >
-            刷新
-          </button>
-        </div>
-      </div>
-
-      <div
-        v-if="!filteredDevices.length"
-        class="card empty-box"
-      >
-        <div style="font-size: 15px; font-weight: 600">暂无已绑定设备</div>
-        <p style="color: #64748b; font-size: 13px; margin: 8px 0 0">
-          在被控电脑上安装并登录 UULink 轻量客户端，设备将自动出现在这里，支持一键网页操控或 MSTSC 直连
-        </p>
-      </div>
-
-      <div
-        v-else
-        class="dev-grid"
-      >
-        <div
-          v-for="dev in filteredDevices"
-          :key="dev.device_id"
-          class="card dev-card"
-          :class="{ offline: !dev.online }"
-        >
-          <div class="dev-top">
-            <div class="dev-icon">
-              {{ dev.os.toLowerCase().includes('win') ? '🪟' : dev.os.toLowerCase().includes('mac') ? '🍎' : '🐧' }}
-            </div>
-            <div class="dev-meta">
-              <div class="dev-name-row">
-                <span class="dev-name">{{ dev.remark || dev.name }}</span>
-                <span
-                  class="badge"
-                  :class="dev.online ? 'badge-online' : 'badge-offline'"
-                >
-                  <span
-                    class="dot"
-                    :class="dev.online ? 'dot-green' : 'dot-gray'"
-                  ></span>
-                  {{ dev.online ? '在线' : '离线' }}
-                </span>
-              </div>
-              <div class="dev-sub mono">
-                ID: {{ formatCode(dev.device_id) }} · {{ dev.os }}
-                <template v-if="dev.monitors?.length">
-                  · {{ dev.monitors[0].width }}×{{ dev.monitors[0].height }}
-                  <span v-if="dev.monitors.length > 1">({{ dev.monitors.length }}屏)</span>
-                </template>
-              </div>
-            </div>
-          </div>
-
-          <div class="dev-actions">
-            <button
-              class="btn btn-primary btn-sm"
-              style="flex: 1"
-              :disabled="!dev.online"
-              @click="emit('open-remote', { deviceId: dev.device_id, password: '', openFiles: false })"
-            >
-              🌐 网页在线控
-            </button>
-            <button
-              class="btn btn-mstsc btn-sm"
-              style="flex: 1"
-              :disabled="!dev.online"
-              @click="openMstscModal(dev.device_id)"
-            >
-              🪟 MSTSC 极速连
-            </button>
-            <button
-              class="btn btn-sm"
-              :disabled="!dev.online"
-              title="跨端文件传输"
-              @click="emit('open-remote', { deviceId: dev.device_id, password: '', openFiles: true })"
-            >
-              📁
-            </button>
-            <button
-              class="btn btn-sm"
-              title="编辑备注"
-              @click="editRemark(dev)"
-            >
-              ✏️
-            </button>
-            <button
-              class="btn btn-sm btn-danger"
-              title="删除记录"
-              @click="deleteDevice(dev)"
-            >
-              🗑️
-            </button>
-          </div>
-        </div>
-      </div>
-    </section>
-
-    <!-- MSTSC (RDP 3389) 穿透连接弹窗 -->
+  <div class="remote-home">
+    <!-- 顶部未连通服务器柔和引导条 -->
     <div
-      v-if="mstscModal.visible"
-      class="modal-mask"
-      @click.self="mstscModal.visible = false"
+      v-if="!serverConnected"
+      class="server-banner"
     >
-      <div class="modal-box">
-        <h3 style="margin: 0 0 6px">🪟 Windows MSTSC (RDP) 加密隧道已就绪</h3>
-        <p style="margin: 0 0 16px; font-size: 12px; color: #94a3b8">
-          已为设备 <b class="mono">{{ mstscModal.deviceId }}</b> 开辟专属加密转发通道，使用微软原生远程桌面协议可获得 4:4:4 矢量清晰度与极低延迟。
-        </p>
+      <div class="sb-left">
+        <span class="warn-dot"></span>
+        <span>尚未连接到 UULink 服务端（当前地址：<b class="mono">{{ serverUrl }}</b>）</span>
+      </div>
+      <button
+        class="btn btn-primary btn-sm"
+        @click="emit('go-settings', 'server')"
+      >
+        前往设置填写服务器地址 →
+      </button>
+    </div>
 
-        <div
-          v-if="mstscModal.loading"
-          style="padding: 24px 0; text-align: center; color: #94a3b8"
-        >
-          正在为目标主机分配专属 RDP 穿透端口...
+    <!-- 核心双卡片区（1:1 对标 UU 远程 / ToDesk 主界面） -->
+    <div class="dual-cards">
+      <!-- 左卡：此设备 -->
+      <section class="card local-card">
+        <div class="card-head">
+          <div class="ch-title">
+            <span class="accent-bar"></span>
+            <span>此设备</span>
+          </div>
+          <span
+            v-if="isDesktop && hostInfo"
+            class="badge"
+            :class="serverConnected && hostInfo.agent_running ? 'badge-online' : 'badge-offline'"
+          >
+            <span
+              class="dot"
+              :class="serverConnected && hostInfo.agent_running ? 'dot-green' : 'dot-gray'"
+            ></span>
+            {{
+              !serverConnected
+                ? '待连接服务器'
+                : hostInfo.agent_running
+                  ? '允许被控中'
+                  : '被控已暂停'
+            }}
+          </span>
+          <span
+            v-else
+            class="badge badge-blue"
+          >
+            Web 控制端
+          </span>
         </div>
-        <div
-          v-else-if="mstscModal.error"
-          style="color: #fca5a5; font-size: 13px; margin-bottom: 16px"
-        >
-          {{ mstscModal.error }}
-        </div>
-        <template v-else>
-          <div class="rdp-info-box">
-            <div class="r-row">
-              <span>连接地址</span>
-              <b class="mono">{{ mstscModal.address }}</b>
-            </div>
-            <div class="r-row">
-              <span>命令行直连</span>
-              <code class="mono">{{ mstscModal.mstscCmd }}</code>
+
+        <template v-if="isDesktop && hostInfo">
+          <div class="cred-block">
+            <div class="cred-label">本机设备代码</div>
+            <div class="cred-row">
+              <span class="big-code mono">{{ formatDeviceCode(hostInfo.device_id) }}</span>
+              <button
+                class="icon-btn"
+                title="复制设备代码"
+                @click="copyText(hostInfo.device_id, '设备代码已复制')"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="16"
+                  height="16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <rect
+                    x="9"
+                    y="9"
+                    width="13"
+                    height="13"
+                    rx="2"
+                  />
+                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                </svg>
+              </button>
             </div>
           </div>
 
-          <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-top: 16px">
+          <div class="cred-block">
+            <div class="cred-label">验证码</div>
+            <div class="cred-row">
+              <span class="pwd-code mono">
+                {{ hidePwd ? '••••••' : hostInfo.access_password || '(免密仅限本人账号)' }}
+              </span>
+              <button
+                class="icon-btn"
+                :title="hidePwd ? '显示验证码' : '隐藏验证码'"
+                @click="hidePwd = !hidePwd"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="16"
+                  height="16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
+                  <circle
+                    cx="12"
+                    cy="12"
+                    r="3"
+                  />
+                </svg>
+              </button>
+              <button
+                class="icon-btn"
+                title="刷新随机验证码"
+                @click="regeneratePwd"
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  width="16"
+                  height="16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                >
+                  <path d="M23 4v6h-6M1 20v-6h6" />
+                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <div class="local-foot">
             <button
-              v-if="isDesktop"
-              class="btn btn-primary"
-              style="flex: 1"
-              @click="handleLaunchLocalMstsc"
+              class="btn btn-sm"
+              @click="copyInvite"
             >
-              🚀 立即拉起本机 mstsc.exe
+              复制邀请口令
             </button>
-            <a
-              :href="mstscModal.downloadUrl"
-              class="btn btn-mstsc"
-              style="flex: 1; text-decoration: none"
-              download
+            <span
+              v-if="hostInfo.rdp_enabled"
+              class="rdp-ready"
             >
-              ⬇️ 下载 .rdp 文件（双击直连）
-            </a>
+              ✓ MSTSC 3389 就绪
+            </span>
             <button
-              class="btn"
-              @click="copyText(mstscModal.mstscCmd, '已复制 mstsc 命令')"
+              v-else-if="hostInfo.os.toLowerCase().includes('win')"
+              class="btn btn-sm"
+              @click="enableLocalRdp"
             >
-              复制命令
+              开启本机 MSTSC
             </button>
           </div>
-          <p style="margin: 12px 0 0; font-size: 11px; color: #64748b">
-            提示：请确保云服务器安全组已放行 13389–13489 TCP 端口，且被控 Windows 已开启系统远程桌面。
-          </p>
         </template>
 
-        <div style="margin-top: 18px; text-align: right">
+        <div
+          v-else
+          class="web-host-guide"
+        >
+          <div class="wh-icon">
+            <svg
+              viewBox="0 0 24 24"
+              width="28"
+              height="28"
+              fill="none"
+              stroke="var(--primary)"
+              stroke-width="1.8"
+            >
+              <rect
+                x="2"
+                y="3"
+                width="20"
+                height="14"
+                rx="2.5"
+              />
+              <path d="M8 21h8M12 17v4" />
+            </svg>
+          </div>
+          <div class="wh-title">网页免安装控制台</div>
+          <p class="wh-desc">
+            当前可在右侧直接输入设备代码发起<strong>网页在线远控</strong>或下载 <strong>.rdp 唤起系统 MSTSC</strong>。如需让本机被他人控制，请安装 1.9MB Windows 客户端。
+          </p>
+          <div class="wh-meta">
+            <span>本机主机名：Web Browser</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 右卡：远程控制设备 -->
+      <section class="card connect-card">
+        <div class="card-head">
+          <div class="ch-title">
+            <span class="accent-bar blue"></span>
+            <span>远程控制设备</span>
+          </div>
+          <span class="hint-tag">支持网页直控 & Windows MSTSC</span>
+        </div>
+
+        <div class="connect-form">
+          <div>
+            <label class="field-label">伙伴设备代码</label>
+            <input
+              v-model="remoteCode"
+              class="input code-input mono"
+              placeholder="请输入对方 8 位设备代码"
+              maxlength="12"
+              @keyup.enter="startWebRemote"
+            />
+          </div>
+
+          <div>
+            <label class="field-label">验证码（登录同一账号可免填）</label>
+            <input
+              v-model="remotePwd"
+              type="password"
+              class="input"
+              placeholder="选填：对方设备的访问验证码"
+              @keyup.enter="startWebRemote"
+            />
+          </div>
+
+          <div class="action-buttons">
+            <button
+              class="btn btn-primary btn-lg"
+              style="flex: 1.25"
+              :disabled="!cleanRemoteCode"
+              @click="startWebRemote"
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="17"
+                height="17"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2.2"
+              >
+                <polygon points="5 3 19 12 5 21 5 3" />
+              </svg>
+              <span>远程连接</span>
+            </button>
+            <button
+              class="btn btn-mstsc btn-lg"
+              style="flex: 1"
+              :disabled="!cleanRemoteCode"
+              @click="emit('open-mstsc', { deviceId: cleanRemoteCode, password: remotePwd })"
+            >
+              <span>MSTSC 连接</span>
+            </button>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- 下半区：快捷画质胶囊 + 最近连接磁贴 -->
+    <section class="card bottom-card">
+      <div class="bc-head">
+        <div class="bc-title">画质模式与最近连接</div>
+        <div class="preset-pills">
           <button
-            class="btn btn-sm"
-            @click="mstscModal.visible = false"
+            v-for="p in presets"
+            :key="p.key"
+            class="pill"
+            :class="{ active: activePreset === p.key }"
+            @click="choosePreset(p.key)"
           >
-            关闭
+            {{ p.label }}
           </button>
         </div>
       </div>
-    </div>
+
+      <div
+        v-if="!recentList.length"
+        class="recent-empty"
+      >
+        暂无历史连接记录，输入上方设备代码发起连接后将自动保存在此处
+      </div>
+      <div
+        v-else
+        class="recent-grid"
+      >
+        <div
+          v-for="item in recentList"
+          :key="item.id"
+          class="recent-tile"
+          @click="remoteCode = item.id"
+        >
+          <div class="rt-icon">
+            <svg
+              viewBox="0 0 24 24"
+              width="18"
+              height="18"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+            >
+              <rect
+                x="2"
+                y="3"
+                width="20"
+                height="14"
+                rx="2"
+              />
+              <path d="M8 21h8M12 17v4" />
+            </svg>
+          </div>
+          <div class="rt-body">
+            <div class="rt-code mono">{{ formatDeviceCode(item.id) }}</div>
+            <div class="rt-links">
+              <span @click.stop="quickConnectRecent(item.id)">在线连接</span>
+              <i>·</i>
+              <span @click.stop="emit('open-mstsc', { deviceId: item.id, password: remotePwd })">
+                MSTSC
+              </span>
+            </div>
+          </div>
+          <button
+            class="rt-del"
+            title="移除记录"
+            @click.stop="delRecent(item.id)"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+    </section>
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import {
-  apiRequest,
+  addRecent,
+  formatDeviceCode,
+  getRecent,
   getServerBaseUrl,
-  getToken,
-  type DeviceItem,
+  LS_DEFAULT_PRESET,
+  removeRecent,
+  type RecentItem,
 } from '../api';
 import { desktopBridge, type HostInfo } from '../tauri-bridge';
 
+const props = defineProps<{
+  serverConnected: boolean;
+}>();
+
 const emit = defineEmits<{
   (e: 'open-remote', payload: { deviceId: string; password: string; openFiles: boolean }): void;
+  (e: 'open-mstsc', payload: { deviceId: string; password: string }): void;
+  (e: 'go-settings', section: 'server' | 'security' | 'display' | 'about'): void;
   (e: 'toast', msg: string): void;
 }>();
 
 const isDesktop = desktopBridge.isDesktop();
 const hostInfo = ref<HostInfo | null>(null);
 const hidePwd = ref(true);
-const devices = ref<DeviceItem[]>([]);
-const keyword = ref('');
-const quickId = ref('');
-const quickPwd = ref('');
-let pollTimer: number | undefined;
+const remoteCode = ref('');
+const remotePwd = ref('');
+const recentList = ref<RecentItem[]>(getRecent());
+const activePreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
+const serverUrl = computed(() => getServerBaseUrl());
 
-const mstscModal = reactive({
-  visible: false,
-  loading: false,
-  error: '',
-  deviceId: '',
-  address: '',
-  mstscCmd: '',
-  downloadUrl: '',
-});
+const presets = [
+  { key: 'office444', label: '办公真彩 4:4:4' },
+  { key: 'uhd4k', label: '4K 60帧超清' },
+  { key: 'esports144', label: '144Hz 极速高刷' },
+  { key: 'eco', label: '弱网流畅' },
+];
 
-const onlineCount = computed(() => devices.value.filter((d) => d.online).length);
-const filteredDevices = computed(() => {
-  const kw = keyword.value.trim().toLowerCase();
-  if (!kw) return devices.value;
-  return devices.value.filter(
-    (d) =>
-      d.device_id.toLowerCase().includes(kw) ||
-      d.name.toLowerCase().includes(kw) ||
-      (d.remark || '').toLowerCase().includes(kw)
-  );
-});
-
-function formatCode(id: string) {
-  return id.length === 8 ? `${id.slice(0, 4)} ${id.slice(4)}` : id;
-}
+const cleanRemoteCode = computed(() => remoteCode.value.replace(/\s+/g, ''));
 
 function copyText(text: string, tip: string) {
   navigator.clipboard?.writeText(text).catch(() => {});
   emit('toast', tip);
 }
 
-async function loadDevices() {
-  try {
-    const res = await apiRequest<{ devices: DeviceItem[] }>('/api/devices');
-    devices.value = res.devices || [];
-  } catch {
-    // ignore background refresh error
-  }
-}
-
-async function refreshHostInfo() {
-  if (!isDesktop) return;
-  try {
-    hostInfo.value = await desktopBridge.getHostInfo();
-  } catch {
-    hostInfo.value = null;
-  }
-}
-
-async function toggleAgent() {
+function copyInvite() {
   if (!hostInfo.value) return;
-  if (hostInfo.value.agent_running) {
-    await desktopBridge.stopHostAgent();
-    emit('toast', '已暂停本机被控服务');
-  } else {
-    await desktopBridge.startHostAgent({
-      serverUrl: getServerBaseUrl(),
-      token: getToken(),
-      accessPassword: hostInfo.value.access_password,
-    });
-    emit('toast', '本机被控服务已启动');
-  }
-  await refreshHostInfo();
-  await loadDevices();
+  const msg = `UULink 远程协助\n设备代码：${formatDeviceCode(hostInfo.value.device_id)}\n验证码：${hostInfo.value.access_password}`;
+  copyText(msg, '已复制设备代码与验证码邀请口令');
 }
 
-async function togglePrivacy() {
+async function regeneratePwd() {
   if (!hostInfo.value) return;
-  const next = !hostInfo.value.privacy_active;
-  await desktopBridge.setPrivacyScreen(next);
-  await refreshHostInfo();
-  emit('toast', next ? '隐私屏防窥遮罩已开启' : '隐私屏已关闭');
+  const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+  let next = '';
+  for (let i = 0; i < 6; i += 1) {
+    next += chars[Math.floor(Math.random() * chars.length)];
+  }
+  await desktopBridge.updateAccessPassword(next);
+  hostInfo.value = await desktopBridge.getHostInfo();
+  hidePwd.value = false;
+  emit('toast', '已生成新验证码');
 }
 
-async function handleEnableRdp() {
+async function enableLocalRdp() {
   try {
     const msg = await desktopBridge.enableWindowsRdp();
     emit('toast', msg);
-    await refreshHostInfo();
+    hostInfo.value = await desktopBridge.getHostInfo();
   } catch (e: any) {
-    emit('toast', e.message || '开启 RDP 失败，请以管理员身份运行客户端');
+    emit('toast', e.message || '请右键以管理员身份运行客户端后开启');
   }
 }
 
-async function promptUpdatePwd() {
-  if (!hostInfo.value) return;
-  const next = window.prompt('请输入新的无人值守访问密码（留空则仅允许本人账号免密直连）', hostInfo.value.access_password);
-  if (next === null) return;
-  await desktopBridge.updateAccessPassword(next.trim());
-  await refreshHostInfo();
-  emit('toast', '访问密码已更新');
+function choosePreset(key: string) {
+  activePreset.value = key;
+  localStorage.setItem(LS_DEFAULT_PRESET, key);
+  emit('toast', '已切换默认串流画质档位');
 }
 
-function startQuickWeb() {
-  const id = quickId.value.replace(/\s+/g, '');
+function startWebRemote() {
+  const id = cleanRemoteCode.value;
   if (!id) return;
-  emit('open-remote', { deviceId: id, password: quickPwd.value, openFiles: false });
+  addRecent(id);
+  recentList.value = getRecent();
+  emit('open-remote', { deviceId: id, password: remotePwd.value, openFiles: false });
 }
 
-async function openMstscModal(deviceId: string) {
-  mstscModal.visible = true;
-  mstscModal.loading = true;
-  mstscModal.error = '';
-  mstscModal.deviceId = deviceId;
-  try {
-    const publicHost = new URL(getServerBaseUrl()).hostname;
-    const res = await apiRequest(`/api/devices/${encodeURIComponent(deviceId)}/rdp-tunnel`, {
-      method: 'POST',
-      body: JSON.stringify({ public_host: publicHost, target_port: 3389 }),
-    });
-    mstscModal.address = res.address;
-    mstscModal.mstscCmd = res.mstsc_cmd;
-    mstscModal.downloadUrl = `${getServerBaseUrl()}${res.rdp_download_url}`;
-  } catch (e: any) {
-    mstscModal.error = e.message || '建立 MSTSC 隧道失败';
-  } finally {
-    mstscModal.loading = false;
+function quickConnectRecent(id: string) {
+  remoteCode.value = id;
+  startWebRemote();
+}
+
+function delRecent(id: string) {
+  removeRecent(id);
+  recentList.value = getRecent();
+}
+
+let hostPollTimer: number | undefined;
+
+async function refreshLocalHost() {
+  if (!isDesktop) return;
+  hostInfo.value = await desktopBridge.getHostInfo().catch(() => null);
+}
+
+watch(
+  () => props.serverConnected,
+  () => {
+    window.setTimeout(refreshLocalHost, 350);
   }
-}
-
-async function handleLaunchLocalMstsc() {
-  try {
-    const msg = await desktopBridge.launchMstsc(mstscModal.address);
-    emit('toast', msg);
-  } catch (e: any) {
-    emit('toast', e.message || '拉起 mstsc 失败');
-  }
-}
-
-async function editRemark(dev: DeviceItem) {
-  const next = window.prompt('请输入设备备注名（如：公司主力机 / 家里4090）', dev.remark || dev.name);
-  if (next === null) return;
-  await apiRequest(`/api/devices/${encodeURIComponent(dev.device_id)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ remark: next.trim() }),
-  });
-  emit('toast', '备注已保存');
-  await loadDevices();
-}
-
-async function deleteDevice(dev: DeviceItem) {
-  if (!window.confirm(`确认移除设备 ${dev.remark || dev.name} (${dev.device_id})？`)) return;
-  await apiRequest(`/api/devices/${encodeURIComponent(dev.device_id)}`, { method: 'DELETE' });
-  emit('toast', '设备已移除');
-  await loadDevices();
-}
+);
 
 onMounted(async () => {
-  await refreshHostInfo();
-  await loadDevices();
-  pollTimer = window.setInterval(loadDevices, 8000);
+  if (isDesktop) {
+    await refreshLocalHost();
+    hostPollTimer = window.setInterval(refreshLocalHost, 4000);
+  }
 });
 
 onUnmounted(() => {
-  if (pollTimer) clearInterval(pollTimer);
+  if (hostPollTimer) clearInterval(hostPollTimer);
 });
 </script>
 
 <style scoped>
-.dash-wrap {
+.remote-home {
   height: 100%;
   overflow-y: auto;
-  padding: 24px 28px 36px;
+  padding: 22px 26px 32px;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
 }
-.host-card {
-  border-color: rgba(59, 130, 246, 0.3);
+.server-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-radius: 10px;
+  background: #fff7e8;
+  border: 1px solid #ffe0b2;
+  font-size: 13px;
+  color: #8a5300;
 }
-.host-top {
+.sb-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.warn-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--warning);
+}
+
+.dual-cards {
+  display: grid;
+  grid-template-columns: 1fr 1.05fr;
+  gap: 16px;
+}
+@media (max-width: 780px) {
+  .dual-cards {
+    grid-template-columns: 1fr;
+  }
+}
+
+.local-card,
+.connect-card {
+  padding: 22px 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-height: 256px;
+}
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 18px;
+}
+.ch-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--text-1);
+}
+.accent-bar {
+  width: 4px;
+  height: 16px;
+  border-radius: 99px;
+  background: var(--primary);
+}
+.accent-bar.blue {
+  background: var(--mstsc);
+}
+.hint-tag {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.cred-block {
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--bg-soft);
+  margin-bottom: 12px;
+}
+.cred-label {
+  font-size: 12px;
+  color: var(--text-3);
+  margin-bottom: 4px;
+}
+.cred-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.big-code {
+  flex: 1;
+  font-size: 27px;
+  font-weight: 700;
+  letter-spacing: 1.5px;
+  color: var(--text-1);
+  user-select: text;
+}
+.pwd-code {
+  flex: 1;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 2px;
+  color: var(--text-1);
+  user-select: text;
+}
+.icon-btn {
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: none;
+  background: #fff;
+  color: var(--text-2);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
+  transition: all 0.15s ease;
+}
+.icon-btn:hover {
+  color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.local-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-top: 4px;
+}
+.rdp-ready {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--primary);
+}
+
+.web-host-guide {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  padding: 12px 6px;
+}
+.wh-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  background: var(--primary-soft);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+.wh-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+.wh-desc {
+  margin: 6px 0 12px;
+  font-size: 12px;
+  line-height: 1.65;
+  color: var(--text-2);
+}
+.wh-meta {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.connect-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.code-input {
+  height: 44px;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: 1px;
+}
+.action-buttons {
+  display: flex;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.bottom-card {
+  padding: 18px 22px;
+}
+.bc-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -512,168 +655,112 @@ onUnmounted(() => {
   flex-wrap: wrap;
   margin-bottom: 14px;
 }
-.host-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 13px;
+.bc-title {
+  font-size: 14px;
   font-weight: 600;
+  color: var(--text-1);
+}
+.preset-pills {
+  display: flex;
+  gap: 6px;
   flex-wrap: wrap;
 }
-.host-controls {
-  display: flex;
-  gap: 8px;
-}
-.host-grid {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 14px;
-}
-@media (max-width: 720px) {
-  .host-grid {
-    grid-template-columns: 1fr;
-  }
-}
-.code-box {
-  background: rgba(9, 13, 22, 0.7);
+.pill {
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
   border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 12px 16px;
-}
-.c-label {
-  font-size: 11px;
-  color: #64748b;
-  margin-bottom: 6px;
-}
-.c-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.c-val {
-  font-size: 22px;
-  font-weight: 700;
-  letter-spacing: 2px;
-  flex: 1;
-}
-.quick-card h3 {
-  margin: 0;
-  font-size: 15px;
-}
-.quick-card p {
-  margin: 4px 0 12px;
+  background: var(--bg-soft);
+  color: var(--text-2);
   font-size: 12px;
-  color: #94a3b8;
+  cursor: pointer;
+  transition: all 0.15s ease;
 }
-.q-row {
-  display: flex;
-  gap: 10px;
-  flex-wrap: wrap;
+.pill:hover {
+  border-color: var(--primary);
+  color: var(--primary);
 }
-.sec-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
+.pill.active {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 600;
 }
-.sec-left,
-.sec-right {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+
+.recent-empty {
+  padding: 20px;
+  text-align: center;
+  color: var(--text-3);
+  font-size: 12px;
+  background: var(--bg-soft);
+  border-radius: 8px;
 }
-.sec-left h3 {
-  margin: 0;
-  font-size: 16px;
-}
-.dev-grid {
+.recent-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
-  gap: 14px;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 10px;
 }
-.dev-card {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-  transition: border-color 0.16s ease, transform 0.16s ease;
-}
-.dev-card:hover {
-  border-color: rgba(59, 130, 246, 0.45);
-  transform: translateY(-1px);
-}
-.dev-card.offline {
-  opacity: 0.65;
-}
-.dev-top {
+.recent-tile {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft);
+  cursor: pointer;
+  transition: all 0.15s ease;
 }
-.dev-icon {
-  width: 42px;
-  height: 42px;
-  border-radius: 12px;
-  background: rgba(59, 130, 246, 0.14);
+.recent-tile:hover {
+  background: #fff;
+  border-color: var(--primary);
+  box-shadow: var(--shadow);
+}
+.rt-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #fff;
+  color: var(--primary);
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 20px;
   flex-shrink: 0;
 }
-.dev-meta {
-  flex: 1;
-  min-width: 0;
-}
-.dev-name-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-.dev-name {
+.rt-code {
   font-size: 14px;
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  color: var(--text-1);
 }
-.dev-sub {
-  margin-top: 4px;
+.rt-links {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--primary);
+  display: flex;
+  gap: 5px;
+}
+.rt-links span:hover {
+  text-decoration: underline;
+}
+.rt-links i {
+  font-style: normal;
+  color: var(--text-3);
+}
+.rt-del {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  color: var(--text-3);
   font-size: 12px;
-  color: #94a3b8;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.15s ease;
 }
-.dev-actions {
-  display: flex;
-  gap: 6px;
+.recent-tile:hover .rt-del {
+  opacity: 1;
 }
-.empty-box {
-  text-align: center;
-  padding: 40px 20px;
-}
-.rdp-info-box {
-  background: #090d16;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.r-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 13px;
-}
-.r-row span {
-  color: #94a3b8;
-}
-.r-row code {
-  background: rgba(59, 130, 246, 0.16);
-  color: #60a5fa;
-  padding: 2px 8px;
-  border-radius: 6px;
+.rt-del:hover {
+  color: var(--danger);
 }
 </style>
