@@ -1,0 +1,30 @@
+name: Windows Authenticode configuration checks
+
+on:
+  push:
+    branches: [dot/windows-signing-0.4.2]
+    paths:
+      - 'scripts/*windows-authenticode.ps1'
+      - 'scripts/test_windows_authenticode.ps1'
+      - '.github/workflows/windows-authenticode-*.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/*windows-authenticode.ps1'
+      - 'scripts/test_windows_authenticode.ps1'
+      - '.github/workflows/windows-authenticode-*.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  fail-closed:
+    name: Windows signing fail-closed tests (no secrets or signing)
+    runs-on: windows-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - shell: pwsh
+        run: ./scripts/test_windows_authenticode.ps1

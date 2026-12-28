@@ -1,0 +1,114 @@
+name: Build verified Authenticode Windows client (manual candidate)
+
+# Optional candidate workflow. Not called by the current regular build/release
+# workflow and never publishes a tag or release.
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type SIGN REVIEWED MAIN only after reviewing the candidate and approving the signing usage'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  signed-client:
+    if: github.repository == 'niocoders/uulink' && github.ref == 'refs/heads/main' && inputs.confirmation == 'SIGN REVIEWED MAIN'
+    runs-on: windows-latest
+    environment: windows-code-signing
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Require separately approved public-trust signing configuration
+        shell: pwsh
+        env:
+          ENABLED: ${{ vars.UULINK_WINDOWS_SIGNING_ENABLED }}
+          AZURE_CLIENT_ID: ${{ vars.UULINK_AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ vars.UULINK_AZURE_TENANT_ID }}
+          AZURE_SUBSCRIPTION_ID: ${{ vars.UULINK_AZURE_SUBSCRIPTION_ID }}
+          ARTIFACT_ENDPOINT: ${{ vars.UULINK_ARTIFACT_ENDPOINT }}
+          ARTIFACT_ACCOUNT: ${{ vars.UULINK_ARTIFACT_ACCOUNT }}
+          ARTIFACT_PROFILE: ${{ vars.UULINK_ARTIFACT_PROFILE }}
+          EXPECTED_PUBLISHER: ${{ vars.UULINK_WINDOWS_PUBLISHER_SUBJECT }}
+          UPDATE_PUBLIC_KEY: ${{ vars.UULINK_UPDATE_PUBLIC_KEY_DER_BASE64 }}
+        run: |
+          if ($env:ENABLED -cne 'true') { throw 'Code signing is not enabled in the protected environment.' }
+          foreach ($name in @('AZURE_CLIENT_ID','AZURE_TENANT_ID','AZURE_SUBSCRIPTION_ID','ARTIFACT_ENDPOINT','ARTIFACT_ACCOUNT','ARTIFACT_PROFILE','EXPECTED_PUBLISHER','UPDATE_PUBLIC_KEY')) {
+            if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) { throw "Missing configuration: $name" }
+          }
+          if ($env:ARTIFACT_ENDPOINT -cnotmatch '^https://[a-z0-9]+\.codesigning\.azure\.net/?$') { throw 'Unrecognized Microsoft Artifact Signing endpoint.' }
+      - name: Run fail-closed signing tests
+        shell: pwsh
+        run: ./scripts/test_windows_authenticode.ps1
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Install project Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed.' }
+          rustup override set 1.99.0
+          if ($LASTEXITCODE -ne 0) { throw 'Rust selection failed.' }
+      - name: Prepare Microsoft signing tools (pinned NuGet packages)
+        shell: pwsh
+        env:
+          ARTIFACT_ENDPOINT: ${{ vars.UULINK_ARTIFACT_ENDPOINT }}
+          ARTIFACT_ACCOUNT: ${{ vars.UULINK_ARTIFACT_ACCOUNT }}
+          ARTIFACT_PROFILE: ${{ vars.UULINK_ARTIFACT_PROFILE }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'uulink-signing-tools'
+          New-Item -Path $tools -ItemType Directory | Out-Null
+          nuget.exe install Microsoft.Windows.SDK.BuildTools -Version 10.0.26100.9169 -Source https://api.nuget.org/v3/index.json -OutputDirectory $tools -ExcludeVersion -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'Windows SDK tools download failed.' }
+          nuget.exe install Microsoft.ArtifactSigning.Client -Version 1.0.151 -Source https://api.nuget.org/v3/index.json -OutputDirectory $tools -ExcludeVersion -NonInteractive
+          if ($LASTEXITCODE -ne 0) { throw 'Artifact Signing client download failed.' }
+          $packages = @(Get-ChildItem -LiteralPath $tools -Recurse -File -Filter '*.nupkg')
+          if ($packages.Count -ne 2) { throw 'Unexpected NuGet package set.' }
+          foreach ($pkg in $packages) {
+            nuget.exe verify -All $pkg.FullName
+            if ($LASTEXITCODE -ne 0) { throw 'NuGet signature verification failed.' }
+          }
+          $tool = @(Get-ChildItem (Join-Path $tools 'Microsoft.Windows.SDK.BuildTools') -Recurse -File -Filter signtool.exe | Where-Object { $_.Directory.Name -eq 'x64' })
+          $dlib = @(Get-ChildItem (Join-Path $tools 'Microsoft.ArtifactSigning.Client') -Recurse -File -Filter Azure.CodeSigning.Dlib.dll | Where-Object { $_.Directory.Name -eq 'x64' })
+          if ($tool.Count -ne 1 -or $dlib.Count -ne 1) { throw 'Expected exactly one x64 SignTool and Artifact Signing dlib.' }
+          $metadata = Join-Path $tools 'metadata.json'
+          @{
+            Endpoint = $env:ARTIFACT_ENDPOINT
+            CodeSigningAccountName = $env:ARTIFACT_ACCOUNT
+            CertificateProfileName = $env:ARTIFACT_PROFILE
+            CorrelationId = "uulink-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+            ExcludeCredentials = @('EnvironmentCredential','ManagedIdentityCredential','WorkloadIdentityCredential','SharedTokenCacheCredential','VisualStudioCredential','VisualStudioCodeCredential','AzurePowerShellCredential','AzureDeveloperCliCredential','InteractiveBrowserCredential')
+          } | ConvertTo-Json | Set-Content -LiteralPath $metadata -Encoding utf8
+          "UULINK_WINDOWS_SIGNTOOL=$($tool[0].FullName)" >> $env:GITHUB_ENV
+          "UULINK_WINDOWS_ARTIFACT_DLIB=$($dlib[0].FullName)" >> $env:GITHUB_ENV
+          "UULINK_WINDOWS_ARTIFACT_METADATA=$metadata" >> $env:GITHUB_ENV
+      - uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2, OIDC only
+        with:
+          client-id: ${{ vars.UULINK_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.UULINK_AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.UULINK_AZURE_SUBSCRIPTION_ID }}
+      - name: Sign the embedded app and installers and verify before upload
+        shell: pwsh
+        env:
+          UULINK_WINDOWS_SIGN_PROVIDER: artifact-signing
+          UULINK_WINDOWS_PUBLISHER_SUBJECT: ${{ vars.UULINK_WINDOWS_PUBLISHER_SUBJECT }}
+          UULINK_UPDATE_PUBLIC_KEY_DER_BASE64: ${{ vars.UULINK_UPDATE_PUBLIC_KEY_DER_BASE64 }}
+        run: ./scripts/build-windows-authenticode.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-authenticode-verified-candidate
+          path: win-authenticode-artifacts/*
+          if-no-files-found: error
+          retention-days: 7
