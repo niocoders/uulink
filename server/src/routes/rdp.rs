@@ -46,6 +46,9 @@ pub async fn create_rdp_tunnel(
             Json(json!({ "error": "目标设备不在线，无法建立 MSTSC 隧道" })),
         ));
     };
+    // A durable grant is limited to the lifecycle-bound UULink host connection.
+    // Legacy RDP TCP bridges do not yet have the same revocation guarantees.
+    let grant_host=host_ref.grant_session.is_some();
     let host_tx = host_ref.tx.clone();
     drop(host_ref);
 
@@ -57,6 +60,8 @@ pub async fn create_rdp_tunnel(
             Json(json!({ "error": "请登录设备所属账号；跨账号控制需要单独授权" })),
         ));
     }
+
+    if grant_host{return Err((StatusCode::FORBIDDEN,Json(json!({"error":"开机待命设备暂不支持独立 RDP 隧道"}))))}
 
     // Legacy RDP is opt-in only on an explicitly configured private network.
     let bind_ip = std::env::var("UULINK_RDP_BIND_ADDR").ok()

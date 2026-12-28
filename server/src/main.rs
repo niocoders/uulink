@@ -5,6 +5,7 @@ mod stream_policy;
 mod realtime_queue;
 mod auth;
 mod config;
+mod host_grant;
 mod db;
 mod db_migration;
 mod routes;
@@ -116,5 +117,5 @@ async fn main() {
     tracing::info!("  访问地址: http://{bind_addr}");
     tracing::info!("====================================================");
 
-    axum::serve(listener, app).await.expect("server error");
+    axum::serve(listener,app.into_make_service_with_connect_info::<std::net::SocketAddr>()).await.expect("server error");
 }
