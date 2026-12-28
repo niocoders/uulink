@@ -90,7 +90,7 @@ pub async fn run_host_agent(
         let target_scale_pct = Arc::new(AtomicU8::new(100));
         let stream_policy=Arc::new(Mutex::new(StreamPolicy::default()));
 
-        // WebRTC UDP P2P 打洞管理器（打洞成功直传视频帧与键鼠，0 服务器带宽消耗）
+        // WebRTC 视频和自由光标路径（可直连或经 TURN，可靠输入保持 WS）
         let p2p = P2pManager::new();
         let (p2p_sig_tx, mut p2p_sig_rx) = mpsc::unbounded_channel::<String>();
         let (p2p_ctrl_tx, mut p2p_ctrl_rx) = mpsc::channel::<(String,String)>(32);
@@ -230,7 +230,7 @@ pub async fn run_host_agent(
                     };
 
                     // Only free pointer motion may use the lossy direct queue. Ordered key/button events use WS.
-                    if !forced_vid.is_empty()&&mtype!="mouse_move"{continue;}
+                    if !forced_vid.is_empty()&&(mtype!="mouse_move"||!p2p.is_authorized(&forced_vid)){continue;}
                     if !viewer_id.is_empty()&&!matches!(mtype,"viewer_joined"|"viewer_left")&&!inputs.active(&viewer_id){continue;}
                     match mtype {
                         "error" if forced_vid.is_empty() && viewer_id.is_empty() => {
@@ -251,6 +251,12 @@ pub async fn run_host_agent(
                                         .await;
                                 });
                             }
+                        }
+                        // Voluntary fallback affects only the server-bound viewer's WebRTC.
+                        // Revoke the P2P authorization (including pending ICE/offer races) while
+                        // keeping the existing authorized WS/input session alive.
+                        "p2p_stop" if forced_vid.is_empty()&&!viewer_id.is_empty() => {
+                            p2p.revoke(&viewer_id).await;
                         }
                         "p2p_ice" => {
                             if let Some(cand) = val.get("candidate").cloned() {

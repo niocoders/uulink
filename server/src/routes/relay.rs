@@ -331,7 +331,7 @@ async fn handle_control_socket(
                     let kind=val.get("type").and_then(|v|v.as_str()).unwrap_or("");
                     // Only controller-originated messages may enter the host control channel.
                     // Never forward forged server lifecycle, policy or tunnel messages.
-                    if !matches!(kind,"p2p_offer"|"p2p_ice"|"stream_config"|"mouse_move"|"mouse_down"|"mouse_up"|"mouse_wheel"|"key_down"|"key_up"|"key_combo"|"privacy_screen"|"clipboard_get"|"clipboard_set"|"file_list"|"file_upload"|"file_download"){continue;}
+                    if !matches!(kind,"p2p_offer"|"p2p_ice"|"p2p_stop"|"stream_config"|"mouse_move"|"mouse_down"|"mouse_up"|"mouse_wheel"|"key_down"|"key_up"|"key_combo"|"privacy_screen"|"clipboard_get"|"clipboard_set"|"file_list"|"file_upload"|"file_download"){continue;}
                     if kind=="stream_config"{
                         let cfg=state.config.read().await;
                         let p=cfg.stream_policy();

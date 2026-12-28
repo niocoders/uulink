@@ -14,7 +14,8 @@
           class="sig-dot"
           :style="{ background: rttColor }"
         ></span>
-        <span class="mono">{{ rttMs }}ms · {{ fps }}FPS</span>
+        <span class="net-tag" :class="connectionBadge.tone" :title="connectionBadge.detail">{{ connectionBadge.label }}</span>
+        <span class="mono" :title="rttTitle">{{ rttDisplay }} · {{ fpsDisplay }}</span>
         <span>展开控制栏 ▾</span>
       </div>
 
@@ -29,14 +30,15 @@
           ></span>
           <span
             class="net-tag"
-            :class="transportMode === 'p2p' ? 'p2p' : 'relay'"
+            :class="connectionBadge.tone"
+            :title="connectionBadge.detail"
           >
-            {{ transportMode === 'p2p' ? 'WebRTC' : 'WebSocket 中继' }}
+            {{ connectionBadge.label }}
           </span>
           <i>|</i>
-          <span class="mono">{{ rttMs }}ms</span>
+          <span class="mono" :title="rttTitle">{{ rttDisplay }} <small>{{ rttSource }}</small></span>
           <i>|</i>
-          <span class="mono" :title="'策略上限 '+streamPolicy.max_fps+' FPS / '+streamPolicy.max_bitrate_mbps+' Mbps 单源视频'">{{ fps }} FPS</span>
+          <span class="mono" :title="'实际绘制 FPS；策略上限 '+streamPolicy.max_fps+' FPS / '+streamPolicy.max_bitrate_mbps+' Mbps 单源视频'">{{ fpsDisplay }}</span>
           <i>|</i>
           <span class="mono">{{ canvasW }}×{{ canvasH }}</span>
         </div>
@@ -285,6 +287,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { apiRequest, getWsBaseUrl, LS_DEFAULT_PRESET } from '../api';
 import {fittedRect,normalizedPoint,cursorDelta,startPad,stepPad,shouldTap,type PadGesture} from '../touch-controller.mjs';
+import {selectedIcePath,p2pDeadlineExceeded,connectionPresentation,type PeerPhase,type VideoSource,type IcePath} from '../transport-status.mjs';
 
 const props = defineProps<{
   deviceId: string;
@@ -329,11 +332,20 @@ function applyStreamPolicy(raw:any){
   const mf=Math.min(120,Math.max(10,Number(raw.max_fps))),mq=Math.min(96,Math.max(35,Number(raw.max_quality)));
   streamPolicy.value={default_fps:Math.min(mf,Math.max(10,Number(raw.default_fps)||60)),default_quality:Math.min(mq,Math.max(35,Number(raw.default_quality)||82)),max_fps:mf,max_quality:mq,max_bitrate_mbps:Math.min(500,Math.max(1,Number(raw.max_bitrate_mbps)))};
 }
-const rttMs = ref(0);
+const wsRttMs = ref<number|null>(null);
+const rtcRttMs = ref<number|null>(null);
 const fps = ref(0);
 const canvasW = ref(1920);
 const canvasH = ref(1080);
-const transportMode = ref<'relay' | 'p2p'>('relay');
+const peerPhase=ref<PeerPhase>('waiting');
+const videoSource=ref<VideoSource>('none');
+const icePath=ref<IcePath>('unknown');
+const connectionBadge=computed(()=>connectionPresentation(peerPhase.value,videoSource.value,icePath.value));
+const rttMs=computed(()=>peerPhase.value==='closed'?null:videoSource.value==='rtc'?rtcRttMs.value:wsRttMs.value);
+const rttDisplay=computed(()=>rttMs.value===null?'— ms':rttMs.value+' ms');
+const rttSource=computed(()=>peerPhase.value==='closed'?'':videoSource.value==='rtc'?'ICE RTT':'服务端 RTT');
+const rttTitle=computed(()=>videoSource.value==='rtc'?'所选 ICE 候选对往返时延，不等同于画面或输入端到端延迟。':'控制端到 WebSocket 服务端的往返时延，不等同于远程设备端到端延迟。');
+const fpsDisplay=computed(()=>videoSource.value==='none'?'— FPS':fps.value+' FPS');
 
 const remoteDir = ref('.');
 const fileItems = ref<RemoteFileItem[]>([]);
@@ -345,15 +357,25 @@ let framesDc: RTCDataChannel | null = null;
 let pendingIce: RTCIceCandidateInit[] = [];
 const frameBuckets = new Map<number, { total: number; received: number; parts: Uint8Array[]; started: number; bytes: number }>();
 let lastP2pFrame: number | null = null;
-let lastP2pAt = 0;
+let lastP2pAt: number|null = null;
+let lastP2pReceivedAt: number|null = null;
+let p2pStartedAt: number|null = null;
+let statsPeer: RTCPeerConnection|null = null;
+let statsEpoch=0;
+let lastIceStatsAt:number|null=null;
 function newerFrame(a:number,b:number){const diff=(a-b)>>>0;return diff!==0 && diff<0x80000000;}
 
 let pingTimer: number | undefined;
+let p2pTimer: number | undefined;
 let fpsCounter = 0;
 let fpsTimer: number | undefined;
+let lastFpsSample = 0;
+let pingSent: {nonce:number;at:number}|null=null;
+let lastWsPongAt: number|null=null;
 let lastMoveTs = 0;
 let rendering = false;
-let pendingFrame: Blob | null = null;
+type VideoFrame={blob:Blob;source:'rtc'|'ws';peer?:RTCPeerConnection};
+let pendingFrame: VideoFrame | null = null;
 let disposed = false;
 let terminalReason='';
 const ready=computed(()=>!connecting.value&&!statusText.value&&!terminalReason);
@@ -369,7 +391,7 @@ let activePointer: { id: number; button: string; x: number; y: number; monitor: 
 const pressedKeys = new Map<string, {key:string;code:string}>();
 
 const rttColor = computed(() => {
-  if (rttMs.value <= 0) return '#94a3b8';
+  if (rttMs.value === null) return '#94a3b8';
   if (rttMs.value < 45) return '#00d67a';
   if (rttMs.value < 100) return '#f59e0b';
   return '#f53f3f';
@@ -384,16 +406,16 @@ function sendWs(obj: Record<string, unknown>) {
 function sendJson(obj: Record<string, unknown>) {
   const t=String(obj.type||'');
   // Ordered keys/clicks/wheel and drag movements share the reliable WS queue.
-  // Only free cursor motion uses direct P2P; never switch a key pair between transports.
-  if(t==='mouse_move' && !activePointer && ctrlDc?.readyState==='open'){
+  // Only free cursor motion may use the active WebRTC path. Ordered input stays on WS.
+  if(t==='mouse_move' && !activePointer && videoSource.value==='rtc' && peerPhase.value==='active' && ctrlDc?.readyState==='open'){
     if(ctrlDc.bufferedAmount>32*1024)return;
     try{ctrlDc.send(JSON.stringify(obj));return;}catch{}
   }
   sendWs(obj);
 }
 
-function handleP2pFrameChunk(buf: ArrayBuffer) {
-  if (buf.byteLength <= 8) return;
+function handleP2pFrameChunk(buf: ArrayBuffer, peer:RTCPeerConnection) {
+  if (disposed||terminalReason||pc!==peer||buf.byteLength<=8)return;
   const dv = new DataView(buf);
   const frameId = dv.getUint32(0, false);
   const chunkIdx = dv.getUint16(4, false);
@@ -428,34 +450,62 @@ function handleP2pFrameChunk(buf: ArrayBuffer) {
   }
   if (bucket.received === bucket.total) {
     frameBuckets.delete(frameId);
-    lastP2pFrame=frameId;lastP2pAt=performance.now();transportMode.value="p2p";
+    lastP2pFrame=frameId;lastP2pReceivedAt=performance.now();
     for(const id of frameBuckets.keys())if(!newerFrame(id,frameId))frameBuckets.delete(id);
-    renderFrame(new Blob(bucket.parts as BlobPart[], { type: 'image/jpeg' }));
+    void renderFrame({blob:new Blob(bucket.parts as BlobPart[],{type:'image/jpeg'}),source:'rtc',peer});
   }
 }
 
-function closeP2p() {
-  transportMode.value = 'relay';
+function closeP2p(next:PeerPhase='closed', notifyHost=false) {
+  // Detach first: stale asynchronous SDP/stats/blob callbacks cannot revive this peer.
+  const oldPeer=pc,oldCtrl=ctrlDc,oldFrames=framesDc;
+  pc=null;ctrlDc=null;framesDc=null;statsPeer=null;statsEpoch++;lastIceStatsAt=null;
+  peerPhase.value=next;icePath.value='unknown';rtcRttMs.value=null;
+  if(videoSource.value==='rtc'||next==='closed')videoSource.value='none';
+  if(pendingFrame?.source==='rtc')pendingFrame=null;
   frameBuckets.clear();
-  lastP2pFrame=null;lastP2pAt=0;
-  pendingIce = [];
-  if (ctrlDc) {
-    try { ctrlDc.close(); } catch {}
-    ctrlDc = null;
+  lastP2pFrame=null;lastP2pAt=null;lastP2pReceivedAt=null;p2pStartedAt=null;
+  pendingIce=[];
+  // Uses the already-authorized, viewer-bound WS signaling channel; never ends the WS session.
+  if(notifyHost&&oldPeer){try{sendWs({type:'p2p_stop'});}catch{}}
+  try{oldCtrl?.close();}catch{}
+  try{oldFrames?.close();}catch{}
+  try{oldPeer?.close();}catch{}
+}
+
+function fallbackP2p(peer:RTCPeerConnection) {
+  if(pc!==peer||disposed||terminalReason)return;
+  closeP2p('fallback',true);
+  emit('toast','WebRTC 无法持续传输画面，已切换 WebSocket 中继');
+}
+
+async function refreshIcePath(peer:RTCPeerConnection) {
+  if(peer!==pc||statsPeer===peer||disposed||terminalReason)return;
+  statsPeer=peer;
+  const epoch=statsEpoch;
+  try{
+    const result=selectedIcePath(await peer.getStats());
+    if(pc===peer&&statsEpoch===epoch){icePath.value=result.path;rtcRttMs.value=result.rttMs;lastIceStatsAt=performance.now();}
+  }catch{
+    if(pc===peer&&statsEpoch===epoch){icePath.value='unknown';rtcRttMs.value=null;lastIceStatsAt=null;}
+  }finally{
+    if(statsPeer===peer)statsPeer=null;
   }
-  if (framesDc) {
-    try { framesDc.close(); } catch {}
-    framesDc = null;
+}
+
+function tickP2p() {
+  const peer=pc;if(!peer||disposed||terminalReason)return;
+  if(p2pDeadlineExceeded(performance.now(),p2pStartedAt,lastP2pAt)){
+    fallbackP2p(peer);return;
   }
-  if (pc) {
-    try { pc.close(); } catch {}
-    pc = null;
-  }
+  if(lastIceStatsAt!==null&&performance.now()-lastIceStatsAt>2500){icePath.value='unknown';rtcRttMs.value=null;lastIceStatsAt=null;}
+  if(framesDc?.readyState==='open')void refreshIcePath(peer);
 }
 
 async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?: string; credential?: string }>) {
-  if (typeof RTCPeerConnection === 'undefined') return;
-  closeP2p();
+  if(disposed||terminalReason||peerPhase.value!=='waiting')return;
+  if (typeof RTCPeerConnection === 'undefined') {peerPhase.value='fallback';return;}
+  let peer: RTCPeerConnection|null=null;
   try {
     const iceServers: RTCIceServer[] = (rawIceServers || [])
       .filter((s) => s && s.urls)
@@ -472,47 +522,66 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
       );
     }
 
-    pc = new RTCPeerConnection({ iceServers });
+    // Default ICE policy: gather direct and relay candidates; ICE prefers direct where viable.
+    // The server's WebSocket video continues until WebRTC supplies the actual frames.
+    peer = new RTCPeerConnection({ iceServers, iceTransportPolicy:'all' });
+    pc=peer;
+    peerPhase.value='negotiating';p2pStartedAt=performance.now();
+    const currentPeer=peer;
+    let offerSent=false;
+    const localIce:RTCIceCandidateInit[]=[];
 
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
-        sendWs({ type: 'p2p_ice', candidate: ev.candidate.toJSON() });
-      }
+    peer.onicecandidate = (ev) => {
+      if (pc!==currentPeer||disposed||terminalReason||!ev.candidate)return;
+      const candidate=ev.candidate.toJSON();
+      if(offerSent)sendWs({type:'p2p_ice',candidate});
+      else if(localIce.length<64)localIce.push(candidate);
     };
 
-    pc.onconnectionstatechange = () => {
-      const st = pc?.connectionState;
-      if (st === 'failed' || st === 'disconnected' || st === 'closed') {
-        transportMode.value = 'relay';
+    const connectionChanged=()=>{
+      if(pc!==currentPeer)return;
+      statsEpoch++;lastIceStatsAt=null;icePath.value='unknown';rtcRttMs.value=null;
+      const st=currentPeer.connectionState,ice=currentPeer.iceConnectionState;
+      if(st==='failed'||st==='closed'||ice==='failed'||ice==='closed'){
+        fallbackP2p(currentPeer);return;
       }
+      // Retry transient disconnects only inside the bounded frame watchdog window.
+      if(st==='connected'||ice==='connected'||ice==='completed')void refreshIcePath(currentPeer);
     };
+    peer.onconnectionstatechange=connectionChanged;
+    peer.oniceconnectionstatechange=connectionChanged;
 
-    ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
-    framesDc = pc.createDataChannel('frames', { ordered: false, maxRetransmits: 0 });
+    ctrlDc = peer.createDataChannel('ctrl', { ordered: true });
+    framesDc = peer.createDataChannel('frames', { ordered: false, maxRetransmits: 0 });
     framesDc.binaryType = 'arraybuffer';
     framesDc.onopen = () => {
-      emit('toast', '已建立 WebRTC 连接；实际直连或 TURN 以网络统计为准');
+      if(pc===currentPeer)void refreshIcePath(currentPeer);
     };
-    framesDc.onclose = () => {
-      transportMode.value = 'relay';
-    };
+    framesDc.onclose = () => {if(pc===currentPeer)fallbackP2p(currentPeer);};
+    framesDc.onerror = () => {if(pc===currentPeer)fallbackP2p(currentPeer);};
     framesDc.onmessage = (ev) => {
+      if(pc!==currentPeer||disposed||terminalReason)return;
       if (ev.data instanceof ArrayBuffer) {
-        handleP2pFrameChunk(ev.data);
+        handleP2pFrameChunk(ev.data,currentPeer);
       } else if (ev.data instanceof Blob) {
-        ev.data.arrayBuffer().then(handleP2pFrameChunk).catch(() => {});
+        ev.data.arrayBuffer().then(buf=>handleP2pFrameChunk(buf,currentPeer)).catch(() => {});
       }
     };
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
+    const offer = await peer.createOffer();
+    if(pc!==currentPeer||disposed||terminalReason)return;
+    await peer.setLocalDescription(offer);
+    if(pc!==currentPeer||disposed||terminalReason)return;
     sendWs({
       type: 'p2p_offer',
-      sdp: offer.sdp,
+      sdp: peer.localDescription?.sdp||offer.sdp,
       ice_servers: iceServers,
     });
+    offerSent=true;
+    for(const candidate of localIce)sendWs({type:'p2p_ice',candidate});
   } catch {
-    closeP2p();
+    if(peer&&pc===peer)fallbackP2p(peer);
+    else if(!peer&&peerPhase.value==='waiting')peerPhase.value='fallback';
   }
 }
 
@@ -754,15 +823,17 @@ function toggleFullscreen() {
   }
 }
 
-async function renderFrame(blob: Blob) {
-  if (disposed || terminalReason) return;
-  if (blob.size > 16 * 1024 * 1024) return;
-  if (rendering) { pendingFrame = blob; return; }
+function rtcFrameRecent(){return pc!==null&&lastP2pReceivedAt!==null&&performance.now()-lastP2pReceivedAt<1500;}
+async function renderFrame(frame: VideoFrame) {
+  if (disposed || terminalReason || (frame.source==='rtc'&&frame.peer!==pc)) return;
+  if (frame.blob.size > 16 * 1024 * 1024) return;
+  if (frame.source==='ws'&&rtcFrameRecent())return;
+  if (rendering) { pendingFrame = frame; return; }
   rendering = true;
   try {
-    const bmp = await createImageBitmap(blob);
+    const bmp = await createImageBitmap(frame.blob);
     const canvas = canvasRef.value;
-    if (canvas && !disposed && !terminalReason) {
+    if (canvas && !disposed && !terminalReason && (frame.source==='rtc'?frame.peer===pc:!rtcFrameRecent())) {
       if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
         canvas.width = bmp.width;
         canvas.height = bmp.height;
@@ -771,10 +842,18 @@ async function renderFrame(blob: Blob) {
         requestAnimationFrame(updatePadMarker);
       }
       const ctx = canvas.getContext('2d');
-      ctx?.drawImage(bmp, 0, 0);
-      connecting.value = false;
-      statusText.value = '';
-      fpsCounter += 1;
+      if(ctx){
+        ctx.drawImage(bmp,0,0);
+        videoSource.value=frame.source;
+        if(frame.source==='rtc'){
+          const firstRtcFrame=peerPhase.value!=='active';
+          lastP2pAt=performance.now();peerPhase.value='active';
+          if(firstRtcFrame&&frame.peer)void refreshIcePath(frame.peer);
+        }
+        connecting.value = false;
+        statusText.value = '';
+        fpsCounter += 1;
+      }
     }
     bmp.close();
   } catch {
@@ -797,35 +876,48 @@ onMounted(async () => {
   try{
     const result=await apiRequest<{ticket:string}>(`/api/devices/${encodeURIComponent(props.deviceId)}/control-ticket`,{method:'POST'});
     ticket=result.ticket;if(!ticket)throw new Error('连接票据未签发');
-  }catch(e:any){connecting.value=false;statusText.value=e?.message||'无法取得远控连接票据';return;}
+  }catch(e:any){connecting.value=false;peerPhase.value='closed';statusText.value=e?.message||'无法取得远控连接票据';return;}
   if(disposed)return;
   const url=`${getWsBaseUrl()}/ws/control/${encodeURIComponent(props.deviceId)}?ticket=${encodeURIComponent(ticket)}`;
   ws = new WebSocket(url);
   ws.binaryType = 'blob';
 
   ws.onopen = () => {
-    pingTimer = window.setInterval(() => {
-      sendJson({ type: 'ping', ts: Date.now() });
-    }, 2000);
+    if(disposed||terminalReason)return;
+    const ping=()=>{
+      if(disposed||terminalReason)return;
+      const now=performance.now();
+      if(lastWsPongAt===null||now-lastWsPongAt>6500)wsRttMs.value=null;
+      pingSent={nonce:Date.now(),at:now};
+      sendWs({type:'ping',ts:pingSent.nonce});
+    };
+    ping();
+    pingTimer = window.setInterval(ping,2000);
+    p2pTimer = window.setInterval(tickP2p,500);
+    lastFpsSample=performance.now();
     fpsTimer = window.setInterval(() => {
-      fps.value = fpsCounter;
-      fpsCounter = 0;
-    }, 1000);
+      const now=performance.now(),seconds=(now-lastFpsSample)/1000;
+      fps.value=seconds>0?Math.round(fpsCounter/seconds):0;
+      fpsCounter=0;lastFpsSample=now;
+    },1000);
   };
 
   ws.onmessage = (ev) => {
     if(disposed||terminalReason)return;
     if (ev.data instanceof Blob) {
-      // Mixed transport hosts may send duplicate relay frames. Fall back if P2P stops delivering.
-      if(lastP2pAt>0 && performance.now()-lastP2pAt<1500)return;
-      transportMode.value="relay";
-      renderFrame(ev.data);
+      // Mixed transport hosts may send duplicate relay frames. Prefer completed RTC frames.
+      if(rtcFrameRecent())return;
+      void renderFrame({blob:ev.data,source:'ws'});
       return;
     }
     try {
       const msg = JSON.parse(String(ev.data));
       if (msg.type === 'pong') {
-        rttMs.value = Math.max(1, Date.now() - Number(msg.ts || Date.now()));
+        if(pingSent&&msg.ts===pingSent.nonce){
+          lastWsPongAt=performance.now();
+          wsRttMs.value=Math.max(0,Math.round(lastWsPongAt-pingSent.at));
+          pingSent=null;
+        }
       } else if (msg.type === 'stream_policy') {
         applyStreamPolicy(msg.policy);pushQualityConfig();
       } else if (msg.type === 'session_ready') {
@@ -833,22 +925,24 @@ onMounted(async () => {
         monitors.value = msg.monitors || [];
         statusText.value = '握手成功，正在加载远程桌面画面...';
         pushQualityConfig();
-        startP2pHandshake(msg.ice_servers || []);
+        void startP2pHandshake(msg.ice_servers || []);
         if (props.openFiles && !androidShell) requestFileList('.');
       } else if (msg.type === 'p2p_answer' && msg.sdp && pc) {
-        pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
-          .then(async () => {
-            for (const c of pendingIce) {
-              await pc?.addIceCandidate(c).catch(() => {});
+        const peer=pc;
+        peer.setRemoteDescription({type:'answer',sdp:msg.sdp})
+          .then(async()=>{
+            if(pc!==peer)return;
+            const buffered=pendingIce;pendingIce=[];
+            for(const c of buffered){
+              if(pc!==peer)return;
+              await peer.addIceCandidate(c).catch(()=>{});
             }
-            pendingIce = [];
-          })
-          .catch(() => {});
+          }).catch(()=>fallbackP2p(peer));
       } else if (msg.type === 'p2p_ice' && msg.candidate && pc) {
         if (pc.remoteDescription) {
           pc.addIceCandidate(msg.candidate).catch(() => {});
         } else {
-          pendingIce.push(msg.candidate);
+          if(pendingIce.length<64)pendingIce.push(msg.candidate);
         }
       } else if (msg.type === 'monitors') {
         monitors.value = msg.monitors || [];
@@ -877,7 +971,7 @@ onMounted(async () => {
         emit('toast',remoteText.value?'已读取远程剪贴板，确认后可复制':'远程剪贴板为空');
       } else if (msg.type === 'error' || msg.type === 'host_offline') {
         terminalReason=msg.message || '远程设备已离线';statusText.value=terminalReason;connecting.value=true;
-        releaseInputs();closeP2p();ws?.close();
+        releaseInputs();closeP2p('closed');ws?.close();
       }
     } catch {
       // ignore
@@ -886,9 +980,11 @@ onMounted(async () => {
 
   ws.onclose = () => {
     releaseInputs();
-    closeP2p();
-    if (pingTimer) clearInterval(pingTimer);
-    if (fpsTimer) clearInterval(fpsTimer);
+    closeP2p('closed');
+    wsRttMs.value=null;pingSent=null;
+    if (pingTimer!==undefined) clearInterval(pingTimer);
+    if (p2pTimer!==undefined) clearInterval(p2pTimer);
+    if (fpsTimer!==undefined) clearInterval(fpsTimer);
     if (!disposed) {
       terminalReason=terminalReason||'连接已断开，请关闭会话后重新连接';statusText.value=terminalReason;
       connecting.value = true;
@@ -897,6 +993,7 @@ onMounted(async () => {
   ws.onerror = () => {
     terminalReason='无法连接服务器，请检查「设置 - 服务器设置」';statusText.value=terminalReason;
     connecting.value = true;
+    releaseInputs();closeP2p('closed');try{ws?.close();}catch{}
   };
 });
 
@@ -907,9 +1004,10 @@ onUnmounted(() => {
   window.removeEventListener('resize',updatePadMarker);resizeObserver?.disconnect();remoteText.value=null;mobileText.value='';clipboardPending=false;
   disposed = true;
   pendingFrame = null;
-  if (pingTimer) clearInterval(pingTimer);
-  if (fpsTimer) clearInterval(fpsTimer);
-  closeP2p();
+  if (pingTimer!==undefined) clearInterval(pingTimer);
+  if (p2pTimer!==undefined) clearInterval(p2pTimer);
+  if (fpsTimer!==undefined) clearInterval(fpsTimer);
+  closeP2p('closed');
   if (ws) ws.close();
 });
 </script>
@@ -980,6 +1078,8 @@ onUnmounted(() => {
   background: rgba(47, 107, 255, 0.25);
   color: #93c5fd;
 }
+.net-tag.neutral {background:rgba(148,163,184,.18);color:#cbd5e1;}
+.hud-stat small {font-size:10px;color:#cbd5e1;}
 .hud-sel {
   height: 26px;
   border-radius: 999px;
