@@ -94,6 +94,11 @@ with tempfile.TemporaryDirectory() as tmp:
         # A controller must not masquerade as the server, nor bypass the configured cap.
         viewer.send({"type":"stream_policy","policy":{"max_fps":120}})
         viewer.send({"type":"viewer_left","viewer_count":0})
+        # A fallback request cannot name another viewer; the server binds it to this ticket.
+        viewer.send({"type":"p2p_stop","viewer_id":"other-session"})
+        fallback=host.recv()
+        assert fallback["type"]=="p2p_stop" and fallback["viewer_id"]==ready["viewer_id"],fallback
+        # The same authorized WebSocket still carries normal control after P2P fallback.
         viewer.send({"type":"stream_config","fps":18446744073709551615,"quality":999,"scale":500})
         cfg=host.recv();assert cfg["type"]=="stream_config" and (cfg["fps"],cfg["quality"],cfg["scale"])==(30,70,1.0),cfg
         update=request("/api/admin/config",{"max_fps":20,"max_quality":55,"max_bitrate_mbps":1},admin,"PUT")["stream_policy"]
@@ -114,4 +119,4 @@ with tempfile.TemporaryDirectory() as tmp:
         if viewer:viewer.close()
         if host:host.close()
         proc.terminate();proc.wait(timeout=10)
-print("one-use WS ticket, owner-only issuance, replay/legacy refusal, stream policy propagation and spoof rejection passed")
+print("one-use WS ticket, owner-only issuance, replay/legacy refusal, stream policy propagation, viewer-bound P2P fallback and spoof rejection passed")
