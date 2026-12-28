@@ -36,7 +36,7 @@ jobs:
           node-version: "22"
       - name: Check source versions and requested release tag
         env:
-          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1') && 'v0.4.1') || '' }}
         run: |
           node scripts/check-version.mjs "$RELEASE_TAG"
           node --test scripts/test_server_switch.mjs scripts/test_server_origin.mjs
@@ -46,7 +46,7 @@ jobs:
       - name: Check update signing readiness
         if: github.event_name != 'pull_request'
         env:
-          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1') && 'v0.4.1') || '' }}
           UPDATE_SIGNING_KEY: ${{ secrets.UULINK_UPDATE_SIGNING_KEY }}
           UPDATE_PUBLIC_KEY: ${{ vars.UULINK_UPDATE_PUBLIC_KEY_DER_BASE64 || '' }}
         run: |
@@ -230,10 +230,57 @@ jobs:
     name: Publish GitHub Release
     permissions:
       contents: write
+      actions: read
     needs: [build-server-linux, build-server-windows, build-client-windows, build-client-linux]
     runs-on: ubuntu-latest
-    if: ${{ always() && !cancelled() && needs.build-server-linux.result == 'success' && (inputs.only_linux_server == 'true' || (needs.build-server-windows.result == 'success' && needs.build-client-windows.result == 'success' && needs.build-client-linux.result == 'success')) && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')) }}
+    if: ${{ always() && !cancelled() && needs.build-server-linux.result == 'success' && (inputs.only_linux_server == 'true' || (needs.build-server-windows.result == 'success' && needs.build-client-windows.result == 'success' && needs.build-client-linux.result == 'success')) && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '') || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1')) }}
     steps:
+      # One-time owner-authorized main release marker; wait for the sibling
+      # Android/database jobs of exactly this revision as well. Never publish on
+      # an ordinary main push or update an existing release.
+      - name: Require Android and database CI on this main release commit
+        if: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, time, urllib.request, urllib.parse
+          repo=os.environ['GITHUB_REPOSITORY']
+          sha=os.environ['GITHUB_SHA']; token=os.environ['GH_TOKEN']
+          wanted={'Database integration','Android controller candidate'}
+          query=urllib.parse.urlencode({'head_sha':sha,'event':'push','per_page':100})
+          url=f'https://api.github.com/repos/{repo}/actions/runs?{query}'
+          last={}
+          for _ in range(40):
+              req=urllib.request.Request(url,headers={'Authorization':'Bearer '+token,'Accept':'application/vnd.github+json','User-Agent':'UULink-Release-CI'})
+              with urllib.request.urlopen(req,timeout=15) as resp:
+                  runs=json.load(resp)['workflow_runs']
+              last={}
+              for run in runs:
+                  if run['name'] in wanted and run['head_sha']==sha and run['head_branch']=='main':
+                      last.setdefault(run['name'],run)
+              failed=[name for name,run in last.items() if run['status']=='completed' and run['conclusion']!='success']
+              if failed:raise SystemExit('Required main CI failed: '+', '.join(failed))
+              if set(last)==wanted and all(x['status']=='completed' and x['conclusion']=='success' for x in last.values()):
+                  print('Android and database CI passed for exact release commit');break
+              time.sleep(15)
+          else:raise SystemExit('Required main CI not complete; no release published')
+          PY
+      - name: Refuse overwriting an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REL_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1') && 'v0.4.1') || '' }}
+          MAIN_RELEASE: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1') }}
+        run: |
+          set -euo pipefail
+          test -n "$REL_TAG"
+          URL="https://api.github.com/repos/$GITHUB_REPOSITORY"
+          CODE="$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$URL/releases/tags/$REL_TAG")"
+          if [[ "$CODE" != 404 ]]; then echo "Existing release or lookup failure ($CODE); refuse to overwrite."; exit 1; fi
+          if [[ "$MAIN_RELEASE" == true ]]; then
+            CODE="$(curl --silent --show-error --max-time 20 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "$URL/git/ref/tags/$REL_TAG")"
+            if [[ "$CODE" != 404 ]]; then echo "Existing tag or lookup failure ($CODE); refuse to retarget."; exit 1; fi
+          fi
       - uses: actions/download-artifact@v4
         with:
           path: release-files
@@ -241,7 +288,7 @@ jobs:
 
       - name: Generate signed update manifest
         env:
-          REL_TAG: ${{ inputs.release_tag || github.ref_name }}
+          REL_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1') && 'v0.4.1') || '' }}
           UPDATE_SIGNING_KEY: ${{ secrets.UULINK_UPDATE_SIGNING_KEY }}
           UPDATE_PUBLIC_KEY: ${{ vars.UULINK_UPDATE_PUBLIC_KEY_DER_BASE64 || '' }}
         run: |
@@ -286,7 +333,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          name: "UULink ${{ inputs.release_tag || github.ref_name }}"
+          tag_name: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1') && 'v0.4.1') || '' }}
+          target_commitish: ${{ github.sha }}
+          name: "UULink ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || ((github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.head_commit.message == 'release-v0.4.1') && 'v0.4.1') || '' }}"
           generate_release_notes: true
           files: release-files/*
