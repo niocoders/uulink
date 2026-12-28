@@ -44,7 +44,20 @@
 - 首次安装只允许从本人信任的管理网络访问，建议防火墙/安全组仅允许内网、VPN 或指定管理地址，不要直接向全网开放管理和 RDP 端口。
 - 已有部署升级、重装前须备份数据、配置、旧二进制和 systemd 单元，停用远程会话并安排维护窗口。不要直接覆盖旧目录。
 
-原有 [install-server.sh](install-server.sh) 可供审查，其历史流程下载 latest、会尝试第三方镜像，未验证发行签名且自动修改防火墙；不推荐直接执行于现有/生产服务器。正式签名发布的安装程序优先采用可信公钥+签名清单核验。已有标准部署请按下一节签名升级。
+### 全新 Linux 安装（固定 v0.4.1，签名校验）
+
+新的 [签名安装脚本](scripts/install-server-signed.sh) 从官方 GitHub HTTPS 下载固定发行版；用本地可信公钥校验清单签名、二进制 SHA-256 与大小。先取得与维护者正式发行匹配的公开 PEM（绝不能上传私钥），再执行：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/niocoders/uulink/70073b043c45cca26095f01e9b5e4fbb6936e147/scripts/install-server-signed.sh -o install-server-signed.sh
+# 审查脚本，确认 update-public.pem 为可信公开密钥
+bash install-server-signed.sh --public-key update-public.pem --check-only
+sudo bash install-server-signed.sh --public-key update-public.pem
+```
+
+默认只监听 127.0.0.1:9527，使用 SSH 隧道完成初始化；确有可信私网访问需要且已收窄防火墙/安全组时显式加 `--listen 0.0.0.0`（不会自动开放防火墙）。非默认端口加 `--port 实际端口`。脚本拒绝覆盖既有安装、服务、用户和更新器配置；重装须先备份并由管理员审查旧安装的迁出，不直接删除数据。原有 [install-server.sh](install-server.sh) 未验证发行签名且自动修改防火墙，仅保留供历史兼容审查，不建议运行在现有/生产服务器。
+
+完成网页初始化（默认 SQLite）后，再按下一节启用后台签名更新。新安装脚本通过隔离模拟安装及签名篡改测试；真实 Linux systemd VM 验收仍待完成。
 
 ### 第一次启用后台系统更新（已有 Linux 服务）
 
