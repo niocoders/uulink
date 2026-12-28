@@ -70,6 +70,7 @@
       v-else-if="loaded"
       class="device-wall"
     >
+      <div class="device-list-labels"><span>设备信息</span><span>状态</span><span>操作</span></div>
       <div
         v-for="dev in filteredDevices"
         :key="dev.device_id"
@@ -428,4 +429,42 @@ onUnmounted(() => {
 .di-foot .btn{flex-grow:1}
 .dev-status{display:flex;justify-content:flex-start}
 @media (max-width:780px){.devlist-page{padding:18px 14px}.devices-header{margin-bottom:14px}.device-search{max-width:none}.device-toolbar{gap:9px}.login-guide{padding:25px 16px;margin-top:18px}.login-guide>div:last-child{flex-wrap:wrap}.dev-item{padding:15px}.device-filters{max-width:100%;overflow:auto}}
+
+/* Equipment inventory uses compact rows rather than independent marketing cards. */
+.devlist-page{background:#f7f8fa;padding:28px 32px 32px}
+.devices-header{margin-bottom:25px}
+.device-toolbar{margin-bottom:13px}
+.device-filters{padding:0;background:transparent;border:0;border-radius:0;gap:2px}
+.filter-chip{border:0;border-radius:5px;padding:8px 12px;font-size:13px}
+.filter-chip.selected{border:0;background:#e9eefc;color:var(--primary)}
+.filter-chip span{background:transparent}
+.filter-chip.selected span{background:#f6f8ff}
+.device-search{background:#fff;max-width:300px}
+.device-wall{display:flex;flex-direction:column;gap:0;border:1px solid var(--border);border-radius:7px;background:#fff;overflow:hidden}
+.device-list-labels{display:grid;grid-template-columns:minmax(190px,1.3fr) 78px minmax(260px,1.2fr);gap:12px;padding:12px 18px;background:#f4f6f9;border-bottom:1px solid var(--border);font-size:12px;color:#687991;font-weight:600}
+.dev-item{display:grid;grid-template-columns:minmax(190px,1.3fr) 78px minmax(260px,1.2fr);gap:12px;align-items:center;border:0;border-bottom:1px solid var(--border);border-radius:0;padding:16px 18px;background:#fff}
+.dev-item:last-child{border-bottom:0}
+.dev-item:hover{border-color:var(--border);background:#f8faff;box-shadow:none}
+.dev-item .pc-avatar{border-radius:6px;background:#edf1fb;color:#4a63a0;width:39px;height:39px}
+.dev-item.is-offline .pc-avatar{background:#f0f2f6;color:#7f8ca0}
+.di-head{gap:11px;min-width:0}
+.di-name{font-size:14px}
+.os-tag{font-size:10px}
+.di-meta{font-size:11px;gap:4px}
+.di-foot{border:0;padding:0;gap:5px;flex-wrap:wrap}
+.di-foot .btn{padding:6px 8px;min-height:31px;font-size:11px}
+.dev-status{min-width:0}
+.login-guide{background:#fff;border:1px dashed #cdd5e1;border-radius:7px;box-shadow:none}
+@media(max-width:900px) and (min-width:701px){.devlist-page{padding:23px 21px}.device-list-labels,.dev-item{grid-template-columns:minmax(150px,1fr) 68px minmax(210px,1.15fr);padding:14px 15px;gap:8px}}
+@media(max-width:700px){
+ .devlist-page{padding:18px 13px}.devices-header{margin-bottom:17px}
+ .device-filters{overflow:hidden}
+ .device-search{max-width:none}
+ .device-list-labels{display:none}
+ .dev-item{display:grid;grid-template-columns:1fr auto;gap:12px;padding:15px 13px}
+ .di-foot{grid-column:1/-1;gap:6px;border-top:1px solid var(--border);padding-top:10px}
+ .di-foot .btn{min-height:36px;font-size:12px}
+ .dev-status{justify-content:flex-end}
+ .di-name-row{gap:4px}
+}
 </style>

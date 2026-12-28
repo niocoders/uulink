@@ -1,5 +1,5 @@
 <template>
-  <div class="uu-shell">
+  <div class="uu-shell" :class="{ 'is-native':isDesktop, 'is-admin':activeTab==='admin' }">
     <!-- 顶部无边框标题栏（Tauri 桌面端显示窗口控制按钮，Web 端显示清爽顶栏） -->
     <header
       class="uu-titlebar"
@@ -254,7 +254,8 @@
             </svg>
             <span>设置</span>
           </button>
-
+          <div v-if="currentUser?.role==='admin'" class="rail-divider"></div>
+          <div v-if="currentUser?.role==='admin'" class="rail-label admin-group-label">平台管理</div>
           <button
             v-if="currentUser?.role === 'admin'"
             class="rail-item"
@@ -936,5 +937,63 @@ onUnmounted(()=>{if(localHostTimer)clearInterval(localHostTimer);});
   .logout-mini { padding:0 4px; }
   .server-pill { max-width: 168px; gap:5px; margin-right:0; padding:0 7px; }
   .uu-content { overflow: hidden; }
+}
+
+/* Second-pass product shell: one primary rail, no floating navigation cards. */
+.uu-shell{background:#fff}
+.uu-titlebar { height:54px; border-color:#e5e8ef; padding:0 22px; }
+.uu-titlebar.desktop { height:36px; padding-left:12px; }
+.uu-titlebar .uu-logo{width:26px;height:26px;border-radius:6px;background:#244cd7}
+.uu-titlebar.desktop .uu-logo{width:23px;height:23px}
+.uu-brand-text{font-size:14px;font-weight:700;letter-spacing:-.02em}
+.titlebar-context{font-size:12px;color:#617087}
+.server-pill{background:transparent;border-color:#dce1e8;border-radius:6px;color:#526279;min-height:28px}
+.server-pill .dot-green{box-shadow:none}
+.server-state{font-size:11px;font-weight:500}
+.uu-rail{background:#14233d;border-right:0;width:180px;min-width:180px;padding:19px 12px 13px;color:#c8d2e5;gap:12px}
+.rail-nav{order:1;gap:5px}
+.rail-label{font-size:10px;color:#8294b3;letter-spacing:.09em;padding:4px 9px}
+.rail-item{font-size:13px;color:#b8c5db;font-weight:500;border:0;border-radius:6px;padding:11px 10px;gap:11px}
+.rail-item:hover:not(.active){color:#fff;background:#233553}
+.rail-item.active{background:#294367;color:#fff;font-weight:600;border:0;box-shadow:inset 3px 0 0 #7f9dff}
+.rail-item svg{width:19px;height:19px;opacity:.92}
+.rail-divider{height:1px;background:#30405d; margin:12px 0 4px}
+.user-box{order:2;border:0;border-radius:6px;background:#20314e;margin:0;padding:10px 8px;color:#fff}
+.user-box:hover{background:#273c60}
+.avatar,.avatar.logged{border-radius:7px;background:#385075;color:#fff;border:0;width:32px;height:32px}
+.user-copy{gap:3px}
+.u-name{font-size:12px;color:#fff;font-weight:550}
+.u-role{color:#91a3be;font-size:10px}
+.rail-foot{order:3;border-top:1px solid #30405d;padding:10px 7px 0;gap:7px}
+.rail-version,.logout-mini{color:#91a3be;font-size:11px}
+.logout-mini:hover{color:#fff}
+.uu-shell.is-admin .uu-rail,.uu-shell.is-native .uu-rail {width:78px;min-width:78px;padding:16px 7px 11px}
+.uu-shell.is-admin .rail-label,.uu-shell.is-native .rail-label{display:none}
+.uu-shell.is-admin .rail-item,.uu-shell.is-native .rail-item{height:61px;flex-direction:column;justify-content:center;align-items:center;gap:6px;font-size:11px;padding:7px 2px}
+.uu-shell.is-admin .rail-item svg,.uu-shell.is-native .rail-item svg{width:21px;height:21px}
+.uu-shell.is-admin .user-box,.uu-shell.is-native .user-box{flex-direction:column;align-items:center;background:transparent;padding:5px 0;gap:4px}
+.uu-shell.is-admin .user-copy,.uu-shell.is-native .user-copy{text-align:center}
+.uu-shell.is-admin .u-name,.uu-shell.is-native .u-name{max-width:62px;font-size:11px}
+.uu-shell.is-admin .u-role,.uu-shell.is-native .u-role,.uu-shell.is-admin .rail-version,.uu-shell.is-native .rail-version{display:none}
+.uu-shell.is-admin .rail-foot,.uu-shell.is-native .rail-foot{align-items:center;padding:7px 0 0}
+.uu-shell.is-admin .rail-divider,.uu-shell.is-native .rail-divider{margin:9px 5px}
+.u-name{line-height:1.5}
+.uu-content{background:var(--bg-base)}
+@media(max-width:700px){
+ .uu-titlebar,.uu-titlebar.desktop{height:46px;padding:0 12px}
+ .uu-titlebar .uu-logo{width:24px;height:24px}
+ .uu-rail,.uu-shell.is-admin .uu-rail,.uu-shell.is-native .uu-rail{width:100%;min-width:0;background:#fff;gap:3px;padding:4px 8px max(4px,env(safe-area-inset-bottom));border-top:1px solid #e6e9f0}
+ .rail-nav{order:1;justify-content:space-around;gap:2px}
+ .rail-label,.rail-divider,.admin-group-label{display:none}
+ .rail-item,.uu-shell.is-admin .rail-item,.uu-shell.is-native .rail-item{width:auto;flex:1;min-height:52px;height:auto;flex-direction:column;justify-content:center;gap:4px;padding:5px 3px;font-size:10px;color:#61718a}
+ .rail-item svg,.uu-shell.is-admin .rail-item svg,.uu-shell.is-native .rail-item svg{width:21px;height:21px}
+ .rail-item.active{box-shadow:none;background:#edf1fc;color:#244cd7}
+ .rail-item:hover:not(.active){background:#f6f7fb;color:#294367}
+ .user-box,.uu-shell.is-admin .user-box,.uu-shell.is-native .user-box{order:2;background:transparent;color:var(--text-1);width:53px;flex-direction:column;gap:3px;padding:3px 0;margin:0;flex-shrink:0}
+ .avatar,.avatar.logged{width:25px;height:25px;background:#e6ebfa;color:#244cd7;font-size:11px}
+ .u-name,.uu-shell.is-admin .u-name,.uu-shell.is-native .u-name{color:#475872;font-size:10px;max-width:51px}
+ .rail-foot,.uu-shell.is-admin .rail-foot,.uu-shell.is-native .rail-foot{order:3;border-top:0;align-items:center;padding:0;flex-shrink:0}
+ .logout-mini{color:#66768d;font-size:10px;min-height:40px}
+ .logout-mini:hover{color:var(--danger)}
 }
 </style>

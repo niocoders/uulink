@@ -1,12 +1,15 @@
 <template>
-  <div class="remote-home">
+  <div class="remote-home" :class="{native:isDesktop, mobileController:androidShell}">
     <header class="workspace-header">
       <div>
-        <p class="workspace-kicker">UULink / 工作台</p>
+        <p class="workspace-kicker">工作空间</p>
         <h1 class="workspace-heading">远程控制</h1>
-        <p class="workspace-subtitle">访问你有权控制的设备，或在本机授权接收远程连接。</p>
+        <p class="workspace-subtitle">连接办公电脑、家庭设备或其他已授权设备。</p>
       </div>
-      <button class="btn" @click="emit('go-settings','display')">画质设置</button>
+      <div class="workspace-tools">
+        <label class="quality-control"><span>默认画质</span><select class="select" :value="activePreset" @change="onPresetChange"><option v-for="p in presets" :key="p.key" :value="p.key">{{p.label}}</option></select></label>
+        <button class="link-button" @click="emit('go-settings','display')" title="画质设置">设置 →</button>
+      </div>
     </header>
     <!-- 顶部未连通服务器柔和引导条 -->
     <div
@@ -26,14 +29,11 @@
     </div>
 
     <!-- 核心双卡片区：左侧本机信息，右侧发起远程连接 -->
-    <div class="dual-cards">
+    <div class="dual-cards connection-workspace">
       <!-- 左卡：此设备 -->
-      <section class="card local-card">
+      <section class="local-card">
         <div class="card-head">
-          <div class="ch-title">
-            <span class="accent-bar"></span>
-            <span>{{ isDesktop ? "本机设备" : "当前控制端" }}</span>
-          </div>
+          <div><p class="panel-kicker">{{ isDesktop ? '接收连接' : '控制模式' }}</p><h2 class="ch-title">{{ isDesktop ? '此设备' : '当前控制端' }}</h2></div>
           <span
             v-if="isDesktop && hostInfo"
             class="badge"
@@ -50,15 +50,20 @@
             }}
           </span>
           <span
-            v-else
+            v-else-if="!isDesktop"
             class="badge badge-blue"
           >
             {{ androidShell ? 'Android 控制端' : 'Web 控制端' }}
           </span>
+          <span v-else class="badge badge-offline">状态未确认</span>
         </div>
 
         <template v-if="isDesktop && hostInfo">
-          <div class="cred-block">
+          <div class="local-identity">
+            <svg viewBox="0 0 24 24" width="29" height="29" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+            <div><strong>{{hostInfo.hostname}}</strong><small>{{hostInfo.os}}</small></div>
+          </div>
+          <div class="cred-block device-code-block">
             <div class="cred-label">本机设备代码</div>
             <div class="cred-row">
               <span class="big-code mono">{{ formatDeviceCode(hostInfo.device_id) }}</span>
@@ -88,10 +93,7 @@
             </div>
           </div>
 
-          <div class="cred-block">
-            <div class="cred-label">访问策略</div>
-            <div class="cred-row">仅设备所属账号可控制</div>
-          </div>
+          <div class="host-policy"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.8" fill="none" aria-hidden="true"><path d="M12 3 4 7v6c0 4 4 7 8 8 4-1 8-4 8-8V7z"/><path d="m9 12 2 2 4-4"/></svg> 仅设备所属账号可控制</div>
           <div class="local-foot">
             <button class="btn btn-sm" :class="hostInfo.agent_running?'btn-danger':'btn-primary'" @click="toggleLocalHost">{{hostInfo.agent_running?'暂停本机被控':'开启本机被控'}}</button>
             <button
@@ -150,16 +152,13 @@
       </section>
 
       <!-- 右卡：远程控制设备 -->
-      <section class="card connect-card">
+      <section class="connect-card">
         <div class="card-head">
-          <div class="ch-title">
-            <span class="accent-bar blue"></span>
-            <span>远程控制设备</span>
-          </div>
-          <span class="hint-tag">{{androidShell?'网页直控':'网页 / MSTSC'}}</span>
+          <div><p class="panel-kicker">建立连接</p><h2 class="ch-title">连接另一台设备</h2></div>
         </div>
 
         <div class="connect-form">
+          <p class="connection-hint">输入对方设备界面中的 8 位代码。</p>
           <div>
             <label class="field-label" for="remote-device-code">对方设备代码</label>
             <input
@@ -173,7 +172,7 @@
             />
           </div>
 
-          <div class="connect-note">仅能连接登录账号所属、已授权的设备。跨账号远控暂不支持。</div>
+          <div class="connect-note">只支持当前账号所属并已授权的设备。</div>
           <div class="action-buttons">
             <button
               class="btn btn-primary btn-lg"
@@ -204,34 +203,22 @@
             </button>
           </div>
         </div>
+        <p class="connection-security"><svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><path d="M12 3 4 7v6c0 4 4 7 8 8 4-1 8-4 8-8V7z"/><path d="m9 12 2 2 4-4"/></svg> 连接前，请确认设备及授权归属。</p>
       </section>
     </div>
 
     <!-- 下半区：快捷画质胶囊 + 最近连接磁贴 -->
-    <section class="card bottom-card">
+    <section class="bottom-card">
       <div class="bc-head">
-        <div><h2 class="bc-title">最近连接</h2><p class="workspace-subtitle">快速连接历史设备</p></div>
-        <div class="preset-pills" aria-label="默认画质模式">
-          <button
-            v-for="p in presets"
-            :key="p.key"
-            class="pill"
-            :class="{ active: activePreset === p.key }"
-            :aria-pressed="activePreset === p.key"
-            @click="choosePreset(p.key)"
-          >
-            {{ p.label }}
-          </button>
-        </div>
+        <div><h2 class="bc-title">最近连接</h2><p class="workspace-subtitle">快速打开历史设备</p></div>
+        <span class="history-count">{{ recentList.length }} 条记录</span>
       </div>
-
       <div
         v-if="!recentList.length"
         class="recent-empty"
       >
         <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="8" width="26" height="18" rx="3"/><path d="M14 32h12M20 26v6M17 16h6M20 13v6"/></svg>
-        <strong>暂无历史连接</strong>
-        <span>输入上方设备代码，开始你的第一次连接。</span>
+        <div class="recent-empty-copy"><strong>暂无历史连接</strong><span>首次尝试连接的设备会出现在这里。</span></div>
       </div>
       <div
         v-else
@@ -264,11 +251,12 @@
           </div>
           <div class="rt-body">
             <div class="rt-code mono">{{ formatDeviceCode(item.id) }}</div>
-            <div class="rt-links">
+            <small class="rt-time">{{new Date(item.ts).toLocaleString('zh-CN',{hour12:false})}}</small>
+          </div>
+          <div class="rt-links">
               <button class="recent-link" @click.stop="quickConnectRecent(item.id)">在线连接</button>
               <i v-if="!androidShell">·</i>
               <button class="recent-link" v-if="!androidShell" @click.stop="emit('open-mstsc', { deviceId: item.id, password: remotePwd })">MSTSC</button>
-            </div>
           </div>
           <button
             class="rt-del"
@@ -376,6 +364,10 @@ async function enableLocalRdp() {
   }
 }
 
+function onPresetChange(event: Event) {
+  const key=(event.target as HTMLSelectElement).value;
+  if(presets.some(p=>p.key===key))choosePreset(key);
+}
 function choosePreset(key: string) {
   activePreset.value = key;
   localStorage.setItem(LS_DEFAULT_PRESET, key);
@@ -789,5 +781,130 @@ onUnmounted(() => {
   .cred-block{padding:10px 12px;margin-bottom:8px}
   .local-foot{gap:6px}
   .recent-empty{min-height:105px;padding:13px}
+}
+
+/* Native workspace: two related tasks share one structured surface. */
+.remote-home{background:#f7f8fa;padding:30px 32px 28px;gap:23px}
+.remote-home .workspace-header{flex-shrink:0;margin:0;align-items:flex-end}
+.remote-home .workspace-kicker{margin:0 0 7px;color:#728198}
+.remote-home .workspace-heading{font-size:29px}
+.workspace-tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.quality-control{display:flex;align-items:center;gap:9px;color:var(--text-3);font-size:12px}
+.quality-control .select{width:128px;height:34px;min-height:34px;background:#fff;line-height:1.4;font-size:12px}
+.link-button{border:0;background:transparent;padding:6px 0;color:var(--primary);font:inherit;font-size:12px;cursor:pointer}
+.link-button:hover{text-decoration:underline}
+.connection-workspace{flex-shrink:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.13fr);gap:0;border:1px solid #dce2ec;border-radius:8px;background:#fff;overflow:hidden}
+.local-card,.connect-card{padding:25px 26px;display:flex;flex-direction:column;justify-content:flex-start;min-width:0;min-height:0;border:0}
+.local-card{border-right:1px solid var(--border);background:#f8f9fc}
+.connect-card{background:#fff}
+.card-head{display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap;margin-bottom:20px}
+.panel-kicker{font-size:11px;color:#788aa1;letter-spacing:.02em;margin:0 0 5px}
+.ch-title{font-size:21px;letter-spacing:-.025em;margin:0;font-weight:650;line-height:1.35;color:var(--text-1)}
+.local-card .badge{margin-top:4px}
+.local-identity{display:flex;gap:12px;align-items:center;min-width:0;color:#546c92;margin-bottom:13px}
+.local-identity div{min-width:0}
+.local-identity strong{display:block;font-size:13px;color:#40516d;overflow-wrap:anywhere}
+.local-identity small{display:block;color:var(--text-3);font-size:11px;margin-top:2px}
+.device-code-block{background:#fff;border:1px solid #dce2ec;margin:0;padding:12px 14px;border-radius:6px}
+.device-code-block .cred-label{color:#687991;font-size:12px;margin-bottom:6px}
+.big-code{font-size:30px;font-weight:650;letter-spacing:.045em;color:#182740}
+.icon-btn{border:1px solid #dce2ec;border-radius:5px;box-shadow:none}
+.host-policy{display:flex;align-items:center;gap:6px;color:var(--text-3);font-size:12px;line-height:1.5;margin:14px 0 12px}
+.host-policy svg{flex-shrink:0;color:#546b8c}
+.local-foot{padding:0;gap:7px;align-items:center}
+.local-foot .btn{font-size:12px;min-height:34px;padding:7px 11px}
+.local-foot .btn-primary{font-weight:600}
+.connect-form{justify-content:flex-start;flex:1;gap:13px;margin:0}
+.connection-hint{margin:0 0 7px;color:var(--text-2);font-size:13px;line-height:1.5}
+.code-input{height:54px;font-size:24px;border:1px solid #c8d1de;background:#fff;font-weight:550;padding:0 15px;border-radius:6px;letter-spacing:.03em}
+.code-input::placeholder{font-size:15px;font-weight:400}
+.code-input:focus{border-color:var(--primary)}
+.connect-note{font-size:12px;line-height:1.5;margin-bottom:3px;color:#65758e}
+.action-buttons{gap:9px;margin:0;align-items:center}
+.action-buttons .btn{min-height:46px;flex:1 1 auto;white-space:nowrap}
+.connection-security{border-top:1px solid var(--border);padding-top:14px;margin:18px 0 0;color:#687991;display:flex;align-items:center;gap:8px;font-size:12px;line-height:1.5}
+.connection-security svg{flex-shrink:0;color:#566f95}
+.web-host-guide{padding:0;align-items:flex-start;justify-content:flex-start;flex:1}
+.wh-icon{width:44px;height:44px;background:transparent;border:1px solid #d5ddeb;border-radius:7px;color:#5c72a2;margin-bottom:10px}
+.wh-title{font-size:15px}
+.wh-desc{line-height:1.7;margin:7px 0 13px}
+.wh-meta{background:transparent;border:0;color:#60738e;padding:0}
+.bottom-card{flex-shrink:0;border:1px solid #dce2ec;border-radius:8px;background:#fff;padding:0;overflow:hidden}
+.bc-head{display:flex;align-items:center;padding:17px 20px;border-bottom:1px solid #e3e7ef;margin:0}
+.bc-title{font-size:15px;font-weight:650}
+.bc-head .workspace-subtitle{font-size:11px;margin-top:4px}
+.history-count{font-size:11px;color:#687991}
+.recent-empty{display:flex;flex-direction:row;justify-content:flex-start;align-items:center;gap:12px;background:transparent;border:0;border-radius:0;min-height:84px;padding:17px 20px;text-align:left}
+.recent-empty svg{color:#9aaac2;width:34px;height:34px;flex-shrink:0}
+.recent-empty-copy{display:flex;flex-direction:column;align-items:flex-start;gap:5px;color:var(--text-3);font-size:12px}
+.recent-empty-copy strong{font-size:13px;color:#475975}
+.recent-grid{display:flex;flex-direction:column;gap:0}
+.recent-tile{border:0;border-radius:0;border-bottom:1px solid #e5e8f0;padding:13px 20px;gap:12px;background:#fff}
+.recent-tile:last-child{border-bottom:0}
+.recent-tile:hover{background:#f6f8fc;box-shadow:none}
+.rt-body{flex:1;min-width:0}
+.rt-icon{border-radius:6px;background:#edf1fb;color:#455f9a}
+.rt-code{color:var(--text-1);font-size:14px}
+.rt-time{display:block;color:var(--text-3);font-size:11px;margin-top:4px}
+.rt-links{margin:0;gap:11px;align-items:center}
+.rt-del{margin-left:0}
+@media(min-width:781px) and (max-width:1150px){
+ .remote-home{padding:24px 25px;gap:17px}
+ .local-card,.connect-card{padding:20px 21px}
+ .card-head{margin-bottom:17px}
+ .local-identity{margin-bottom:11px}
+ .big-code{font-size:27px}
+ .ch-title{font-size:20px}
+}
+@media(min-width:781px) and (max-height:700px){
+ .remote-home{padding:19px 23px 22px;gap:14px}
+ .remote-home .workspace-kicker{margin-bottom:3px}
+ .remote-home .workspace-heading{font-size:25px}
+ .remote-home .workspace-subtitle{margin-top:4px}
+ .local-card,.connect-card{padding:18px 20px}
+ .card-head{margin-bottom:13px}
+ .local-identity{margin-bottom:10px}
+ .device-code-block{padding:9px 12px}
+ .host-policy{margin:10px 0}
+ .connection-hint{margin-bottom:2px}
+ .connect-form{gap:10px}
+ .code-input{height:48px}
+ .connection-security{margin-top:12px;padding-top:9px}
+ .action-buttons .btn{min-height:41px}
+ .bc-head{padding:13px 17px}
+ .recent-empty{padding:13px 17px;min-height:67px}
+}
+@media(max-width:780px){
+ .remote-home{padding:17px 13px;gap:14px}
+ .remote-home .workspace-heading{font-size:25px}
+ .remote-home .workspace-kicker{margin-bottom:5px}
+ .workspace-tools{gap:10px}
+ .quality-control .select{height:34px;min-height:34px}
+ .connection-workspace{grid-template-columns:1fr;gap:0;border-radius:7px}
+ .connect-card{grid-row:1;padding:20px 17px}
+ .local-card{grid-row:2;border-top:1px solid var(--border);border-right:0;padding:17px}
+ .connect-card .card-head{margin-bottom:12px}
+ .code-input{height:49px}
+ .ch-title{font-size:19px}
+ .card-head{margin-bottom:10px}
+ .connection-hint{margin-bottom:0}
+ .connection-security{margin-top:13px;padding-top:10px}
+ .local-card .wh-icon{display:none}
+ .local-card .wh-title{font-size:13px}
+ .local-card .wh-desc{font-size:12px;line-height:1.6;margin:5px 0}
+ .local-card .wh-meta{font-size:11px}
+ .mobileController .local-card{padding:13px 16px;gap:3px}
+ .mobileController .local-card .card-head{margin:0;align-items:center}
+ .mobileController .local-card .panel-kicker,.mobileController .local-card .wh-title,.mobileController .local-card .wh-meta{display:none}
+ .mobileController .local-card .ch-title{font-size:13px}
+ .mobileController .local-card .badge{margin-top:0}
+ .mobileController .local-card .wh-desc{font-size:12px;margin:5px 0 0}
+ .mobileController .connect-card{padding:17px}
+ .mobileController .connection-security{padding-top:10px}
+ .bc-head{padding:14px 15px}
+ .recent-empty{padding:15px;min-height:70px}
+ .recent-tile{padding:12px 14px;gap:8px;flex-wrap:wrap}
+ .rt-links{gap:8px}
+ .recent-link{min-height:32px}
 }
 </style>

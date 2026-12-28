@@ -76,6 +76,8 @@ async function capture(page,name){
  await admin.getByRole('heading',{name:'全局管理后台'}).waitFor();
  await admin.getByRole('progressbar',{name:'设备在线率'}).waitFor();
  assert.equal(await admin.getByRole('progressbar').getAttribute('aria-valuenow'),'67');
+ assert.equal(await admin.locator('.mini-table tbody tr').count(),3);
+ await admin.getByRole('heading',{name:'平台总览'}).waitFor();
  await admin.waitForTimeout(3000); // Wait until login toast and transition finish.
  await capture(admin,'uulink-admin-desktop');
  await noHorizontal(admin,'admin desktop');
@@ -99,6 +101,12 @@ async function capture(page,name){
  await user.getByRole('heading',{name:'远程控制',exact:true}).waitFor();
  await user.getByText('本机设备代码',{exact:true}).waitFor();
  assert.equal(await user.getByRole('button',{name:'开启本机被控'}).count(),1);
+ await user.getByText('Office-PC',{exact:true}).waitFor();
+ await user.locator('.quality-control select').selectOption('eco');
+ assert.equal(await user.evaluate(()=>localStorage.getItem('uulink_default_preset')),'eco');
+ await user.locator('.quality-control select').selectOption('server_default');
+ await user.waitForTimeout(2950); // Remove the preset toast before taking a screenshot.
+
  await capture(user,'uulink-client-desktop');
  await noHorizontal(user,'client desktop 960x640');
  await user.setViewportSize({width:840,height:560});
@@ -124,6 +132,12 @@ async function capture(page,name){
  assert.equal(await mobile.getByRole('button',{name:'MSTSC 连接'}).count(),0);
  await capture(mobile,'uulink-client-mobile');
  await noHorizontal(mobile,'client Android 390');
+ const mobilePanelBounds=await mobile.evaluate(()=>{
+   const bounds=selector=>document.querySelector(selector).getBoundingClientRect();
+   return {connectBottom:bounds('.connect-card').bottom,localTop:bounds('.local-card').top,localBottom:bounds('.local-card').bottom,recentTop:bounds('.bottom-card').top};
+ });
+ assert.ok(mobilePanelBounds.connectBottom<=mobilePanelBounds.localTop+1 && mobilePanelBounds.localBottom<=mobilePanelBounds.recentTop+1,'Mobile workspace panels must not overlap: '+JSON.stringify(mobilePanelBounds));
+
  await mobile.getByRole('button',{name:'设备列表',exact:true}).click();
  await mobile.getByText('办公室电脑',{exact:true}).waitFor();
  await noHorizontal(mobile,'devices Android 390');

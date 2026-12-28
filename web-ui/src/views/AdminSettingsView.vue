@@ -1,58 +1,85 @@
 <template>
   <div class="admin-wrap">
-    <header class="admin-head workspace-header">
-      <div><p class="workspace-kicker">UULink / 管理空间</p><h1 class="workspace-heading">全局管理后台</h1><p class="workspace-subtitle">一站式管理平台状态、用户、设备及服务配置</p></div>
-      <div class="admin-actions">
-        <span class="refresh-label" v-if="refreshed">刷新于 {{ refreshed }}</span>
-        <button class="btn" :disabled="loading" @click="loadAll">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>
-          {{ loading ? '刷新中…' : '刷新数据' }}
-        </button>
-      </div>
-    </header>
-    <div v-if="loadError" class="notice error" role="alert">{{ loadError }} · 数据未确认，请重新刷新。</div>
-    <nav class="tabs" aria-label="全局管理">
-      <button v-for="t in tabs" :key="t.id" class="admin-tab" :class="{selected: tab === t.id}" :aria-current="tab===t.id?'page':undefined" @click="tab = t.id">{{ t.label }}</button>
-    </nav>
-    <section v-if="tab === 'overview'" class="overview-layout">
-      <div class="stat-grid">
-        <div class="card stat-card">
-          <div class="stat-label"><span class="stat-icon devices-icon"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></span><span>在线设备</span></div>
-          <strong class="mono">{{ loaded ? overview.online_hosts : '—' }}</strong><small>当前注册 {{ loaded ? overview.total_devices : '—' }} 台</small>
+    <aside class="admin-navigation">
+      <div class="admin-nav-title"><span class="nav-caption">运营控制台</span><h2>全局管理后台</h2></div>
+      <nav class="tabs" aria-label="全局管理">
+        <template v-for="group in tabGroups" :key="group.label">
+          <div class="admin-nav-label">{{ group.label }}</div>
+          <button v-for="t in group.items" :key="t.id" class="admin-tab" :class="{selected: tab === t.id}" :aria-current="tab===t.id?'page':undefined" @click="tab = t.id">
+            <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="t.icon"/></svg><span>{{ t.label }}</span>
+          </button>
+        </template>
+      </nav>
+      <div class="admin-nav-foot"><span class="dot dot-green" v-if="loaded"></span><span class="dot dot-gray" v-else></span><span>{{ loaded ? '管理数据已读取' : '管理数据未确认' }}</span></div>
+    </aside>
+    <div class="admin-stage">
+      <header class="admin-head workspace-header">
+        <div class="admin-title-block"><p class="workspace-kicker">管理后台 / {{ activeTabMeta?.label }}</p><h1 class="workspace-heading">{{ activeTabMeta?.label }}</h1><p class="workspace-subtitle">{{ activeTabMeta?.description }}</p></div>
+        <div class="admin-actions">
+          <span class="refresh-label" v-if="refreshed">上次刷新 {{ refreshed }}</span>
+          <button class="btn" :disabled="loading" @click="loadAll">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>
+            {{ loading ? '刷新中…' : '刷新数据' }}
+          </button>
         </div>
-        <div class="card stat-card">
-          <div class="stat-label"><span class="stat-icon session-icon"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-6 4 12 3-6h4" stroke-linejoin="round"/></svg></span><span>活跃会话</span></div>
-          <strong class="mono">{{ loaded ? overview.active_sessions : '—' }}</strong><small>当前实时控制连接</small>
+      </header>
+      <div v-if="loadError" class="notice error" role="alert">{{ loadError }} · 数据未确认，请重新刷新。</div>
+      <section v-if="tab === 'overview'" class="overview-layout">
+        <div class="section-caption"><h2>平台指标</h2><span>当前运行快照</span></div>
+        <div class="stat-grid">
+          <div class="stat-card">
+            <div class="stat-label"><span class="dot" :class="loaded&&overview.online_hosts>0?'dot-green':'dot-gray'"></span><span>在线设备</span></div>
+            <strong class="mono">{{ loaded ? overview.online_hosts : '—' }}</strong><small>注册设备 {{ loaded ? overview.total_devices : '—' }} 台</small>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">活跃会话</div>
+            <strong class="mono">{{ loaded ? overview.active_sessions : '—' }}</strong><small>当前控制连接</small>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">用户总数</div>
+            <strong class="mono">{{ loaded ? overview.total_users : '—' }}</strong><small>平台已创建账号</small>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">运行时长</div>
+            <strong class="mono">{{ loaded ? uptime : '—' }}</strong><small>服务端 v{{ loaded && overview.version ? overview.version : '—' }}</small>
+          </div>
         </div>
-        <div class="card stat-card">
-          <div class="stat-label"><span class="stat-icon users-icon"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3"/><path d="M3 20v-3a6 6 0 0 1 12 0v3M16 5a3 3 0 1 1 0 6M18 14a5 5 0 0 1 3 5v1"/></svg></span><span>用户总数</span></div>
-          <strong class="mono">{{ loaded ? overview.total_users : '—' }}</strong><small>全站已创建账号</small>
+        <div class="overview-grid">
+          <div class="detail fleet-card surface-panel">
+            <div class="panel-head">
+              <div><h2>设备与连接状态</h2><p class="muted">已登记设备的实时快照</p></div><button class="text-action" @click="tab='devices'">全部设备 <span>→</span></button>
+            </div>
+            <template v-if="onlinePercentage!==null">
+              <div class="fleet-summary">
+                <div class="fleet-number mono">{{ onlinePercentage }}<small>%</small><span>在线率</span></div>
+                <div class="fleet-distribution">
+                  <div class="fleet-legend"><span><i class="dot dot-green"></i> 在线 <b>{{ overview.online_hosts }}</b></span><span><i class="dot dot-gray"></i> 离线 <b>{{ overview.total_devices-overview.online_hosts }}</b></span></div>
+                  <div class="fleet-meter" role="progressbar" aria-label="设备在线率" :aria-valuenow="onlinePercentage" aria-valuemin="0" aria-valuemax="100"><div :style="{width:onlinePercentage+'%'}"></div></div>
+                </div>
+              </div>
+            </template>
+            <p v-else class="fleet-empty">{{ loaded && overview.total_devices === 0 ? '暂无已登记设备' : '暂无法计算在线比例' }}</p>
+            <div class="mini-table-heading">最近上线设备</div>
+            <div class="table-wrap mini-table">
+              <table><thead><tr><th>设备</th><th>系统</th><th>状态</th><th>最后上线</th></tr></thead><tbody>
+                <tr v-for="d in recentDevices" :key="d.device_id"><td><strong>{{d.remark||d.name}}</strong><small class="mono">{{formatDeviceCode(d.device_id)}}</small></td><td>{{d.os}}</td><td><span class="status-text" :class="{online:d.online}"><i class="dot" :class="d.online?'dot-green':'dot-gray'"></i>{{d.online?'在线':'离线'}}</span></td><td>{{formatDate(d.last_seen)}}</td></tr>
+                <tr v-if="!recentDevices.length"><td colspan="4" class="muted">{{loaded?'暂无记录':'数据未确认'}}</td></tr>
+              </tbody></table>
+            </div>
+            <p class="fleet-foot">活跃连接数不代表画面已传输。设备状态以最近一次读取为准。</p>
+          </div>
+          <div class="detail system-card surface-panel">
+            <div class="panel-head"><div><h2>运行与配置</h2><p class="muted">服务端运行信息</p></div><span class="badge" :class="loaded?'badge-online':'badge-offline'">{{ loaded ? '已读取' : loading ? '读取中' : '未确认' }}</span></div>
+            <dl><div><dt>服务版本</dt><dd>{{ loaded ? (overview.version || '未确认') : '未确认' }}</dd></div><div><dt>实际数据库</dt><dd>{{ loaded ? overview.db_mode.toUpperCase() : '未确认' }}</dd></div><div><dt>注册策略</dt><dd>{{ loaded ? (cfg.allow_register ? '允许注册' : '关闭自助注册') : '未确认' }}</dd></div><div><dt>最后刷新</dt><dd>{{ refreshed || '尚未成功读取' }}</dd></div></dl>
+            <div class="system-links">
+              <button @click="tab='settings'"><span><strong>全局配置</strong><small>品牌、注册与画质策略</small></span><span>→</span></button>
+              <button @click="tab='database'"><span><strong>数据库</strong><small>引擎、配置与数据迁移</small></span><span>→</span></button>
+              <button @click="tab='update'"><span><strong>系统更新</strong><small>可信签名版本与维护状态</small></span><span>→</span></button>
+            </div>
+          </div>
         </div>
-        <div class="card stat-card">
-          <div class="stat-label"><span class="stat-icon uptime-icon"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><span>运行时长</span></div>
-          <strong>{{ loaded ? uptime : '—' }}</strong><small>服务端 v{{ loaded && overview.version ? overview.version : '—' }}</small>
-        </div>
-      </div>
-      <div class="overview-grid">
-        <div class="card detail fleet-card">
-          <div class="section-head"><h2>设备状态</h2><button class="btn btn-sm" @click="tab='devices'">查看设备 →</button></div>
-          <p class="muted">已登记设备的实时在线比例</p>
-          <template v-if="onlinePercentage!==null">
-            <div class="fleet-number mono">{{ onlinePercentage }}<small>%</small><span>在线率</span></div>
-            <div class="fleet-meter" role="progressbar" aria-label="设备在线率" :aria-valuenow="onlinePercentage" aria-valuemin="0" aria-valuemax="100"><div :style="{width:onlinePercentage+'%'}"></div></div>
-            <div class="fleet-legend"><span><i class="dot dot-green"></i> 在线 <b>{{ overview.online_hosts }}</b></span><span><i class="dot dot-gray"></i> 离线 <b>{{ overview.total_devices-overview.online_hosts }}</b></span></div>
-          </template>
-          <p v-else class="fleet-empty">{{ loaded && overview.total_devices === 0 ? '暂无已登记设备' : '暂无法计算在线比例' }}</p>
-          <div class="fleet-foot">活跃连接并不等同于已传输画面，请以具体连接状态为准。</div>
-        </div>
-        <div class="card detail system-card">
-          <div class="section-head"><h2>系统信息</h2><span class="badge" :class="loaded?'badge-online':'badge-offline'">{{ loaded ? '数据已读取' : loading ? '读取中' : '未确认' }}</span></div>
-          <dl><div><dt>服务版本</dt><dd>{{ loaded ? (overview.version || '未确认') : '未确认' }}</dd></div><div><dt>实际数据库</dt><dd>{{ loaded ? overview.db_mode.toUpperCase() : '未确认' }}</dd></div><div><dt>数据最近刷新</dt><dd>{{ refreshed || '尚未成功读取' }}</dd></div><div><dt>注册策略</dt><dd>{{ loaded ? (cfg.allow_register ? '允许注册' : '关闭自助注册') : '未确认' }}</dd></div></dl>
-          <div class="section-head system-foot"><button class="btn btn-sm" @click="tab='database'">数据库</button><button class="btn btn-sm" @click="tab='update'">系统更新</button></div>
-        </div>
-      </div>
-      <div class="notice authority-note"><strong>权限与安全</strong><span>全局管理权限与跨账号远控授权分离。未经单独授权，不允许接管其他用户的设备。</span></div>
-    </section>
+        <div class="notice authority-note"><svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><path d="M12 3 4 7v6c0 4 4 7 8 8 4-1 8-4 8-8V7z"/><path d="m9 12 2 2 4-4"/></svg><strong>权限与安全</strong><span>全局管理权限与跨账号远控授权分离。未经单独授权，不允许接管其他用户的设备。</span></div>
+      </section>
     <section v-else-if="tab === 'devices'" class="card detail">
       <div class="section-head"><div><h3>全站设备</h3><p class="muted">{{ loaded ? '共 '+allDevices.length+' 台 · '+filteredDevices.length+' 台匹配' : '设备数据未确认' }}</p></div><input v-model="query" class="input search" aria-label="搜索设备" placeholder="搜索设备、备注或系统"/></div>
       <div class="table-wrap"><table><thead><tr><th>状态</th><th>设备代码</th><th>名称</th><th>归属</th><th>系统</th><th>最后上线</th></tr></thead><tbody>
@@ -127,14 +154,25 @@
       <p class="muted">此为独立的停机运维操作。确认后重新验证目标并暂停新远控连接，迁移逐项核对，旧库及配置保留，启动健康检查失败时恢复原配置。</p>
       <p v-if="dbState.migration.users !== undefined" class="muted">已核验：{{dbState.migration.users}} 个用户、{{dbState.migration.devices}} 台设备。</p>
     </section>
+    </div>
   </div>
 </template>
 <script setup lang="ts">
 import { onMounted, onUnmounted, reactive, ref, computed, watch } from 'vue';
 import { apiRequest, formatDeviceCode, type DeviceItem } from '../api';
 const emit = defineEmits<{(e:'open-remote',payload:{deviceId:string;password:string;openFiles:boolean}):void;(e:'open-mstsc',payload:{deviceId:string;password:string}):void;(e:'toast',msg:string):void}>();
-const tabs = [{id:'overview', label:'平台总览'},{id:'devices',label:'设备管理'},{id:'users',label:'用户管理'},{id:'settings',label:'全局配置'},{id:'database',label:'数据库'},{id:'update',label:'系统更新'},{id:'audit',label:'操作审计'}];
+const tabs = [
+  {id:'overview',label:'平台总览',description:'掌握服务端状态、设备连接和平台运行信息。',icon:'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'},
+  {id:'devices',label:'设备管理',description:'查询全站设备、归属与连接状态。',icon:'M3 4h18v13H3zM8 21h8M12 17v4'},
+  {id:'users',label:'用户管理',description:'管理账号状态以及普通用户的访问权限。',icon:'M4 21v-3c0-3 2-5 6-5s6 2 6 5v3M10 10a4 4 0 1 0 0-8 4 4 0 0 0 0 8M17 4a4 4 0 0 1 0 8M19 15c2 1 3 3 3 5'},
+  {id:'audit',label:'操作审计',description:'查询必要操作与会话元数据。',icon:'M5 3h11l3 3v15H5zM9 9h6M9 13h6M9 17h4'},
+  {id:'settings',label:'全局配置',description:'管理品牌、注册策略及服务端画质限制。',icon:'M3 6h18M3 12h18M3 18h18M8 3v6M16 9v6M10 15v6'},
+  {id:'database',label:'数据库',description:'查看实际数据库引擎与迁移维护状态。',icon:'M4 6a8 3 0 1 0 16 0 8 3 0 1 0-16 0M4 6v6a8 3 0 0 0 16 0V6M4 12v6a8 3 0 0 0 16 0v-6'},
+  {id:'update',label:'系统更新',description:'检查官方签名发行版及安全升级状态。',icon:'M20 11a8 8 0 1 0-2 6M20 4v7h-7'}
+];
+const tabGroups = [{label:'运营管理',items:tabs.slice(0,4)},{label:'系统维护',items:tabs.slice(4)}];
 const tab = ref('overview'), loading=ref(false), saving=ref(false), loaded=ref(false), loadError=ref(''), refreshed=ref(''), query=ref(''), userQuery=ref('');
+const activeTabMeta=computed(()=>tabs.find(t=>t.id===tab.value));
 type AuditEvent={id:number;actor_id:number;action:string;target:string;session_id:string;created_at:string};
 const auditRows=ref<AuditEvent[]>([]),auditNext=ref<number|null>(null),auditBusy=ref(false),auditError=ref(''),auditLoaded=ref(false);
 const auditLabels:Record<string,string>={account_created:'创建账号',account_disabled:'停用账号',account_enabled:'启用账号',account_password_reset:'重置密码',config_change_requested:'请求修改全局配置',database_migration_requested:'请求迁移数据库',update_requested:'请求升级服务端',control_connected:'控制连接建立',control_disconnected:'控制连接结束'};
@@ -191,6 +229,7 @@ async function submitAccountPolicy(u:ManagedUser,action:string,password?:string)
 }
 async function resetAccountPassword(){if(!resetTarget.value||userBusy.value||!window.confirm('重置该普通用户密码，并使旧登录失效？'))return;await submitAccountPolicy(resetTarget.value,'reset_password',resetPassword.value)}
 
+const recentDevices=computed(()=>loaded.value?[...allDevices.value].sort((a,b)=>(Date.parse(b.last_seen)||0)-(Date.parse(a.last_seen)||0)).slice(0,4):[]);
 const filteredDevices=computed(()=>allDevices.value.filter(d=>[d.device_id,d.name,d.remark,d.os].join(' ').toLowerCase().includes(query.value.trim().toLowerCase())));
 const filteredUsers=computed(()=>allUsers.value.filter(u=>[u.username,u.role].join(' ').toLowerCase().includes(userQuery.value.trim().toLowerCase())));
 const onlinePercentage = computed(() => {
@@ -279,4 +318,125 @@ tbody tr:last-child td { border-bottom:0; }
 .search { max-width:260px; }
 @media(max-width:1090px){.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-wrap{padding:22px 18px}.create-account{grid-template-columns:1fr 1fr}.create-account button{justify-self:start}}
 @media(max-width:780px){.admin-wrap{padding:16px 13px;gap:14px}.stat-card{padding:13px;min-height:125px;gap:8px}.stat-card strong{font-size:25px}.overview-grid{grid-template-columns:1fr}.detail{padding:16px}.create-account{grid-template-columns:1fr}.cfg-grid{grid-template-columns:1fr}.admin-tab{padding:9px 12px}.refresh-label{font-size:10px}.admin-actions{justify-content:flex-start}.stat-label{gap:6px}.stat-icon{width:28px;height:28px}.stat-card .stat-label span:not(.stat-icon){font-size:12px}.stat-card small{font-size:11px}.authority-note{display:block}.authority-note strong{display:block;margin-bottom:4px}}
+
+/* Operations console with a persistent secondary navigation and structured data. */
+.admin-wrap{display:grid;grid-template-columns:192px minmax(0,1fr);gap:0;padding:0;overflow:hidden;height:100%;background:#f7f8fa}
+.admin-navigation{background:#fff;border-right:1px solid var(--border);display:flex;flex-direction:column;min-height:0;padding:24px 12px 12px;overflow:auto}
+.admin-nav-title{padding:0 11px 25px}
+.nav-caption{font-size:11px;color:#708096}
+.admin-nav-title h2{font-size:16px;font-weight:670;margin:5px 0 0}
+.admin-navigation .tabs{display:flex;flex-direction:column;gap:3px;overflow:visible;background:transparent;border:0;padding:0;flex:1;min-height:0}
+.admin-nav-label{font-size:11px;font-weight:600;color:#8593a6;padding:15px 10px 6px}
+.admin-tab{display:flex;align-items:center;gap:10px;text-align:left;font-size:13px;padding:10px 11px;min-height:40px;border:0;border-radius:5px;font-weight:500;color:#4c5d75;background:transparent}
+.admin-tab svg{flex-shrink:0}
+.admin-tab.selected{font-weight:600;color:#244cd7;background:#edf1fd;border:0}
+.admin-tab:hover:not(.selected){background:#f3f5f9}
+.admin-nav-foot{margin-top:18px;border-top:1px solid var(--border);padding:14px 9px 2px;font-size:11px;display:flex;align-items:center;gap:7px;color:var(--text-3)}
+.admin-stage{padding:27px 30px 30px;overflow:auto;min-width:0;min-height:0;display:flex;flex-direction:column;gap:20px}
+.admin-head{margin:0;gap:14px;align-items:flex-end}
+.admin-head p.workspace-kicker{color:#65758e;margin:0 0 10px;font-size:12px;font-weight:500}
+.admin-head h1.workspace-heading{font-size:30px;margin:0;font-weight:670}
+.admin-head p.workspace-subtitle{margin:7px 0 0;font-size:13px}
+.admin-actions{gap:15px}
+.refresh-label{font-size:11px;color:#75849b}
+.admin-actions .btn{font-size:12px;background:#fff}
+.overview-layout{gap:15px;flex-shrink:0}
+.section-caption{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.section-caption h2{font-size:14px;font-weight:650;margin:0}
+.section-caption span{font-size:11px;color:var(--text-3)}
+.stat-grid{gap:0;background:#fff;border:1px solid var(--border);border-radius:7px;overflow:hidden;grid-template-columns:repeat(4,minmax(0,1fr))}
+.stat-card{padding:17px 19px;min-height:120px;gap:8px;border-right:1px solid var(--border);background:#fff}
+.stat-card:last-child{border-right:0}
+.stat-label{font-size:13px;color:#52647c;display:flex;align-items:center;gap:7px;font-weight:500}
+.stat-card strong{font-size:34px;color:#1a2941;letter-spacing:-.04em;font-weight:650;line-height:1.2}
+.stat-card small{font-size:12px;color:#77869a}
+.overview-grid{grid-template-columns:minmax(0,1.6fr) minmax(260px,1fr);gap:18px;align-items:stretch}
+.surface-panel{border:1px solid var(--border);border-radius:7px;background:#fff;padding:0}
+.panel-head{padding:16px 20px 14px;display:flex;align-items:flex-start;justify-content:space-between;gap:10px;border-bottom:1px solid var(--border)}
+.panel-head h2{font-size:16px;line-height:1.45;font-weight:650}
+.panel-head .muted,.fleet-card .panel-head .muted{font-size:12px;line-height:1.5;margin:3px 0 0}
+.text-action{border:0;background:transparent;padding:4px 0;color:var(--primary);font:inherit;font-size:12px;white-space:nowrap;cursor:pointer}
+.text-action span{margin-left:4px}
+.text-action:hover{text-decoration:underline}
+.fleet-summary{display:flex;align-items:center;gap:23px;padding:18px 20px;min-width:0}
+.fleet-number{font-size:40px;display:flex;align-items:baseline;white-space:nowrap;color:#1f304a}
+.fleet-number small{font-size:20px}
+.fleet-number span{font-size:11px;color:#64758c;margin-left:8px}
+.fleet-distribution{flex:1;min-width:120px}
+.fleet-legend{font-size:11px;gap:5px}
+.fleet-legend span{gap:4px}
+.fleet-meter{height:8px;margin:11px 0 0;border-radius:3px}
+.fleet-meter div{border-radius:3px;background:#20866a}
+.fleet-empty{margin:14px 20px;border-radius:5px;background:#f6f8fa;border:0}
+.mini-table-heading{margin:3px 20px 10px;font-size:12px;font-weight:600;color:var(--text-2)}
+.mini-table.table-wrap{border:0;border-radius:0;overflow:auto}
+.mini-table table{min-width:440px;white-space:nowrap}
+.mini-table th,.mini-table td{padding:10px 14px;font-size:12px}
+.mini-table th:first-child,.mini-table td:first-child{padding-left:20px}
+.mini-table th:last-child,.mini-table td:last-child{padding-right:20px}
+.mini-table td strong{font-size:13px;font-weight:600;color:var(--text-1)}
+.mini-table td small{display:block;font-size:11px;color:var(--text-3);margin-top:4px}
+.status-text{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-3)}
+.status-text.online{color:#147453}
+.fleet-foot{margin:0;padding:13px 20px 16px;border-top:1px solid var(--border);font-size:11px}
+.system-card dl{border:0;border-radius:0;display:block;margin:0;padding:6px 20px 2px}
+.system-card dl div{padding:10px 0;background:transparent;border:0;border-bottom:1px solid var(--border);display:flex;align-items:baseline;justify-content:space-between;gap:12px}
+.system-card dl div:last-child{border-bottom:0}
+.system-card dt{font-size:12px;white-space:nowrap}
+.system-card dd{margin:0;text-align:right;font-size:13px;font-weight:550}
+.system-links{border-top:1px solid var(--border);margin-top:8px;padding:4px 20px 12px}
+.system-links button{width:100%;display:flex;align-items:center;justify-content:space-between;text-align:left;padding:11px 0;gap:8px;border:0;background:transparent;color:var(--primary);cursor:pointer;border-bottom:1px solid var(--border)}
+.system-links button:last-child{border-bottom:0}
+.system-links button strong{display:block;color:var(--text-1);font-size:13px;font-weight:600}
+.system-links button small{display:block;color:var(--text-3);font-size:11px;margin-top:4px}
+.system-links button:hover strong{color:var(--primary)}
+.authority-note{border-radius:6px!important;padding:12px 14px!important;background:#fff!important;border-color:var(--border)!important;font-size:12px!important;gap:9px;align-items:center}
+.authority-note svg{flex-shrink:0;color:#5a6b85}
+.authority-note strong{color:#40516c;font-weight:600}
+.admin-stage>.card.detail{padding:23px;border-radius:7px}
+.admin-stage>.card.detail h3{font-size:18px}
+.table-wrap{border-radius:6px}
+th{background:#f4f6f9;color:#64748b;font-weight:600}
+td{padding:14px 12px}
+.cfg-grid .input,.cfg-grid .select{background:#fff}
+@media(min-width:701px) and (max-width:1190px){
+ .admin-wrap{grid-template-columns:164px minmax(0,1fr)}
+ .admin-navigation{padding:20px 9px}
+ .admin-nav-title{padding:0 9px 16px}
+ .admin-stage{padding:24px 20px;gap:20px}
+ .overview-grid{grid-template-columns:1fr}
+ .stat-card{padding:16px 14px}
+ .stat-card strong{font-size:26px}
+ .stat-card small{font-size:11px}
+}
+@media(max-width:850px){.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.stat-card:nth-child(-n+2){border-bottom:1px solid var(--border)}.stat-card:nth-child(2){border-right:0}}
+@media(max-width:700px){
+ .admin-wrap{display:flex;flex-direction:column;overflow:hidden}
+ .admin-navigation{padding:6px 10px;border-right:0;border-bottom:1px solid var(--border);flex-shrink:0;overflow-x:auto}
+ .admin-nav-title,.admin-nav-label,.admin-nav-foot{display:none}
+ .tabs,.admin-navigation .tabs{display:flex;flex-direction:row;overflow:visible;min-height:40px;gap:3px}
+ .admin-tab{padding:9px 10px;flex-shrink:0;font-size:12px;gap:5px}
+ .admin-tab svg{width:15px;height:15px}
+ .admin-stage{padding:20px 14px;gap:17px;min-height:0}
+ .admin-head h1.workspace-heading{font-size:25px}
+ .admin-actions{justify-content:flex-start;gap:10px}
+ .stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .stat-card{padding:12px 13px;min-height:104px;gap:6px}
+ .stat-card strong{font-size:26px}
+ .stat-card small{font-size:11px}
+ .overview-grid{grid-template-columns:1fr;gap:12px}
+ .panel-head{padding:15px 14px}
+ .fleet-summary{padding:16px 14px;gap:12px}
+ .fleet-number{font-size:32px}
+ .fleet-number span{display:none}
+ .fleet-meter{height:7px}
+ .mini-table-heading{margin:3px 14px 10px}
+ .mini-table th:first-child,.mini-table td:first-child{padding-left:14px}
+ .system-card dl{padding:3px 14px}
+ .system-links{padding:2px 14px 8px}
+ .authority-note{display:flex;flex-wrap:wrap}
+ .authority-note strong{margin:0}
+ .authority-note span{flex-basis:100%}
+ .admin-stage>.card.detail{padding:16px}
+}
 </style>

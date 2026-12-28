@@ -323,3 +323,33 @@ button:focus-visible, a:focus-visible, [tabindex]:focus-visible {
 @media (prefers-reduced-motion: reduce) {
   *,*::before,*::after { scroll-behavior:auto !important; transition-duration:.01ms !important; animation-duration:.01ms !important; }
 }
+
+/* Enterprise-density refinement: crisp surfaces and an understated indigo accent. */
+:root{
+ --bg-base:#f7f8fa;
+ --bg-side:#fff;
+ --bg-soft:#f5f7fa;
+ --bg-input:#fff;
+ --border:#e1e5ec;
+ --border-strong:#c8d1de;
+ --text-1:#17263f;
+ --text-2:#46566d;
+ --text-3:#687991;
+ --primary:#244cd7;
+ --primary-hover:#193ab7;
+ --primary-soft:#edf1fd;
+ --shadow:none;
+ --radius:8px;
+}
+.card{border-radius:8px;box-shadow:none}
+.btn{border-radius:6px;box-shadow:none;font-weight:550}
+.btn-primary{box-shadow:none}
+.btn-lg{border-radius:6px}
+.btn-primary:hover:not(:disabled){box-shadow:none}
+.input,.select{border-radius:6px;background:#fff}
+.badge{border-radius:4px;font-size:11px;padding:3px 7px}
+.dot-green{box-shadow:none}
+.workspace-heading{font-size:26px;font-weight:650;letter-spacing:-.035em}
+.workspace-kicker{font-size:11px;text-transform:none;letter-spacing:.015em;color:#60738e;font-weight:500}
+.workspace-subtitle{font-size:13px;margin-top:6px}
+@media(max-width:700px){.workspace-heading{font-size:24px}.workspace-subtitle{line-height:1.6}}
