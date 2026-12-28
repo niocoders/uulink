@@ -1,32 +1,127 @@
-# UULink — Rust + Tauri 远程桌面
+# UULink — 超轻量跨平台远程桌面
 
-MIT 许可；面向合法、经设备所有人授权的自部署远程办公与技术支持。Rust/Axum 服务端、Vue 3 网页、Rust/Tauri 原生客户端。
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/niocoders/uulink)](https://github.com/niocoders/uulink/releases)
+[![Build & Release](https://github.com/niocoders/uulink/actions/workflows/build-release.yml/badge.svg)](https://github.com/niocoders/uulink/actions/workflows/build-release.yml)
 
-> **v0.4.1 候选补丁**：此分支包含安全与稳定性调整，尚需 CI 和真实设备回归。已有 v0.4.0 安装包见 [Releases](https://github.com/niocoders/uulink/releases)。禁止把源码中未验证的功能宣传为商用就绪。
+**Rust + Tauri 2 + Vue 3** 自部署远程办公与技术支持软件。单文件 Linux 服务端内置网页、SQLite 默认零外部数据库依赖，支持桌面客户端和浏览器控制。仅用于本人或明确获得设备所有者授权的设备。
 
-## 能力与限制
+## 最新正式版：v0.4.1
 
-| 模块 | 当前范围 |
+[发布说明与全部下载](https://github.com/niocoders/uulink/releases/tag/v0.4.1) · [正式版签名构建](https://github.com/niocoders/uulink/actions/runs/52308181467)
+
+| 平台 | 安装包 |
 |---|---|
-| 账号与控制 | 登录账号登记设备；仅设备所属账号控制；跨账号需额外经同意的未来授权流程。全局管理员查看管理全站信息，管理不等于自动接管。 |
-| Web 远控 | 浏览器 Canvas、JPEG 流、键鼠、显示器选择；WebSocket 中继与 WebRTC DataChannel，实际直连或 TURN 取决于网络。 |
-| 画质 | JPEG 原始分辨率、软件编码、预设帧率最高目标 120 FPS；4K/144Hz、硬件编解码尚未实测。 |
-| RDP | 旧式透明转发仅在可信私有网络中显式开启，默认禁用；不推荐直接公网暴露。 |
-| 文件 | 本机用户下载目录（或 Home）下 UULink Transfers，共享范围受限、25 MiB 上限、禁止覆盖；分块续传待实现。 |
-| 更新 | 只检查 GitHub 官方版本；未启用可信签名链前不自动执行安装包。 |
-| 数据库 | 候选增加 SQLx SQLite / PostgreSQL / MySQL 多引擎与停机迁移、目标验证、旧库保留；真实外部引擎 CI 与维护切流尚待验收。 |
-| 管理台 | 管理员默认进入全局后台；概览、用户查询、设备状态、基础配置。角色生命周期和审计待实现。 |
-| 客户端 | Windows 桌面安装包、服务端 Linux/Windows；Linux 客户端需要当前 CI 验证，macOS 不在本阶段承诺范围。 |
+| Windows x64 客户端 | [EXE](https://github.com/niocoders/uulink/releases/download/v0.4.1/UULink_0.4.1_x64-setup.exe) / [MSI](https://github.com/niocoders/uulink/releases/download/v0.4.1/UULink_0.4.1_x64_en-US.msi) |
+| Linux x64 客户端 | [DEB](https://github.com/niocoders/uulink/releases/download/v0.4.1/UULink_0.4.1_amd64.deb) |
+| Linux x86_64 服务端 | [静态二进制](https://github.com/niocoders/uulink/releases/download/v0.4.1/uulink-server-linux-x86_64) |
+| Windows x86_64 服务端 | [EXE](https://github.com/niocoders/uulink/releases/download/v0.4.1/uulink-server-windows-x86_64.exe) |
+| Android 控制端 | [CI 调试 APK 构建](https://github.com/niocoders/uulink/actions/runs/52307330821)（非正式签名应用，登录 GitHub 下载 Artifact） |
 
-## 构建及运维
+四个 Windows/Linux 构建和发布签名已通过；[数据库集成测试](https://github.com/niocoders/uulink/actions/runs/52307330663)、[Android 构建及 lint](https://github.com/niocoders/uulink/actions/runs/52307330821) 通过。实际设备安装、独立 systemd VM 升级/回滚、长时间运行及帧率/延迟仍需验收。不是 UU / ToDesk 同等级性能承诺。
 
-查看 [工程路线](docs/commercial-readiness.md) 与 [仓库规则](AGENTS.md)。每次提交不自动发布新版本，版本号按 MAJOR.MINOR.PATCH 统一，准备发布时运行 `node scripts/check-version.mjs`。
+## 一、功能概览
 
-仅在本人或明确有权管理的服务器和设备上安装。生产环境请以 HTTPS/WSS 反向代理及可信网络隔离为前提，禁止直接暴露未加固的管理端口。首次安装请在受信网络中完成，默认关闭开放注册。RDP 要求管理员在可信内网显式配置私有监听地址；没有配置时保持关闭。
+| 功能 | 当前支持及边界 |
+|---|---|
+| 服务端初始化 | 浏览器初始化向导，默认 SQLite，注册策略和网络设置 |
+| Web 远程控制 | 浏览器画面、键鼠、组合键、显示器切换；WebSocket 中继与 WebRTC DataChannel，直连取决于实际网络 |
+| 桌面客户端 | Windows/Linux Tauri 2；设备绑定、连接状态、画质配置、系统托盘及本机授权被控 |
+| 画质与弱网 | JPEG 画面、最新帧优先、有界队列、动态画质/FPS；预设最高目标 120 FPS，4K/144Hz、硬件编解码未实测 |
+| 多屏与隐私 | 多屏切换；隐私屏为软件遮罩，不等于硬件级黑屏 |
+| 文件与剪贴板 | 受限共享目录与文本剪贴板；单文件 25 MiB 上限，禁止覆盖 |
+| 全局管理 | 管理员独立后台、账号创建/停用/启用/重置、全站设备状态、审计、数据库和更新；管理员无权直接接管其他账号设备 |
+| 数据库 | SQLite / MySQL / PostgreSQL，维护迁移保留账号、设备、审计等数据；非空目标拒绝覆盖，非在线热切换 |
+| 一键更新 | Linux standalone systemd + 默认 SQLite 首次安装可信升级器后，管理后台验证官方签名、维护备份和回滚；客户端签名校验并明确确认安装 |
+| Android | 手机控制电脑、触控板/拖动/文本输入；目前是控制端调试候选，不支持手机被控 |
+| RDP | 旧式透明转发仅受信私网显式启用，默认关闭；不是公网安全隧道 |
 
-数据库初次初始化使用 SQLite；多引擎切换须按 [维护迁移流程](docs/database-migration.md)，禁止直接改 db_mode 字段。外部数据库的正式自动程序升级仍待原生备份验证。
+## 二、服务端安装和重装
 
-已有安装脚本和容器配置可供自行审查：[`install-server.sh`](install-server.sh)、[`docker-compose.yml`](docker-compose.yml)。正式发布需 Windows 及 Linux 适用构建和测试全部通过。
+### 安装前
+
+- Linux x86_64 标准独立部署使用 `/opt/uulink` 和 systemd，默认 TCP 9527。
+- 首次安装只允许从本人信任的管理网络访问，建议防火墙/安全组仅允许内网、VPN 或指定管理地址，不要直接向全网开放管理和 RDP 端口。
+- 已有部署升级、重装前须备份数据、配置、旧二进制和 systemd 单元，停用远程会话并安排维护窗口。不要直接覆盖旧目录。
+
+原有 [install-server.sh](install-server.sh) 可供审查，其历史流程下载 latest、会尝试第三方镜像，未验证发行签名且自动修改防火墙；不推荐直接执行于现有/生产服务器。正式签名发布的安装程序优先采用可信公钥+签名清单核验。已有标准部署请按下一节签名升级。
+
+### 第一次启用后台系统更新（已有 Linux 服务）
+
+若尚未安装升级器，其状态不会随 GitHub 发布自动改变。先确保服务健康、数据库已经初始化为默认 SQLite、准备**与 GitHub 正式发行匹配的本地可信公钥 PEM**（不是私钥）。下载正式标签中的两个脚本：
+
+```bash
+mkdir -p ~/uulink-updater && cd ~/uulink-updater
+curl -fSL https://raw.githubusercontent.com/niocoders/uulink/v0.4.1/scripts/install-server-updater.sh -o install-server-updater.sh
+curl -fSL https://raw.githubusercontent.com/niocoders/uulink/v0.4.1/scripts/uulink-upgrade-worker.py -o uulink-upgrade-worker.py
+# 将可信 update-public.pem 放到当前目录，先审查两个脚本
+sudo bash install-server-updater.sh --public-key update-public.pem --migrate-service-user
+```
+
+上面默认 dry-run，不修改服务。默认端口不是 9527 时需追加 `--port 实际端口`。确认检查通过、无既有升级器冲突且已准备维护窗口后，才在命令末追加 `--apply`。如果当前服务版本仍是 v0.4.0，已经配置的升级器可以首次执行官方签名升级：
+
+```bash
+sudo env UULINK_HEALTH_PORT=9527 /usr/bin/python3 /usr/local/libexec/uulink-upgrade-worker.py --manual-version 0.4.1 --confirm-maintenance
+```
+
+端口按实际修改；已运行 v0.4.1 时无需再次升级到相同版本。以后以全局管理员登录「系统更新」检查并点击确认升级，不是发布即强制静默安装。当前备份/回滚执行器支持标准 SQLite 部署，外部数据库、自定义路径、Docker、Windows 服务端需独立维护流程。
+
+详细：[服务端升级及回滚](docs/server-upgrade.md) · [数据库迁移](docs/database-migration.md) · [客户端更新](docs/client-update.md)。
+
+### Docker（可选，独立环境测试）
+
+```bash
+git clone --branch v0.4.1 https://github.com/niocoders/uulink.git
+cd uulink
+docker compose up -d
+```
+
+部署前审查 `docker-compose.yml` 中的端口映射；默认映射包含 RDP 端口段，非私网请移除未使用的映射、限制入口。Docker 不使用当前 systemd 升级器。
+
+## 三、连接与客户端使用
+
+1. 访问服务端 `http://服务器地址:9527` 或 HTTPS 域名，在受信网络完成初始配置及管理员创建。
+2. 安装本机客户端，在连接设置录入服务器地址，登录账号、登记所属设备。开启被控须本机设备所有者明确授权。
+3. 同一账号登录网页/客户端，选择已登记在线设备发起控制。设备主人的本机控制状态和停止能力应始终保留。
+4. 支持显式 HTTP（例如 `http://192.168.1.20:9527`），非回环 HTTP 会要求风险确认；裸域名默认 HTTPS，不能静默降级。HTTP 传输认证信息及画面是明文，建议可信内网/VPN，公网使用 HTTPS/WSS。详见 [HTTP 兼容说明](docs/http-compatibility.md)。
+
+## 四、数据库与管理后台
+
+全局管理员可进入独立数据概览、用户管理、设备管理、审计、数据库维护和系统更新页面。普通账号只控制所属设备；管理员不是默认接管所有设备的角色。
+
+数据库迁移前准备专用空目标库、安全备份和维护窗口。通过本地受限 DSN 文件配置 MySQL/PostgreSQL，禁止在公开页面提交数据库密码或直接修改 `db_mode`。迁移以源/目标数据一致性及健康检查为准，旧源库保留。见 [数据库迁移流程](docs/database-migration.md)。
+
+## 五、项目架构及构建
+
+```text
+uulink/
+├── server/              Rust / Axum / SQLx / 内嵌 Web UI
+├── web-ui/              Vue 3 + TypeScript（Web / Tauri 复用）
+├── client/              Rust + Tauri 2（桌面端）
+├── android-controller/  Android Java 控制端
+├── scripts/             签名升级器、测试、安装脚本
+├── docs/                部署、运维、安全、性能与验证文档
+└── .github/workflows/   多平台构建和签名发布
+```
+
+构建：`cd web-ui && npm ci && npm run build`；`cargo test --locked --manifest-path server/Cargo.toml`；Android 使用 Gradle 8.13 / JDK 17（见 [Android README](android-controller/README.md)）。
+
+维护者可进入 [Actions → Build & Release](https://github.com/niocoders/uulink/actions/workflows/build-release.yml) 使用 `server_url` 预置服务器地址。留空 release_tag 只构建；发布新版本需匹配签名配置与版本，禁止重写已有 tag。版本采用 MAJOR.MINOR.PATCH，普通文档和代码提交不需要增加版本号，准备新发行时运行 `node scripts/check-version.mjs`。
+
+## 六、完整文档
+
+| 文档 | 链接 |
+|---|---|
+| 安装及服务端签名更新 | [服务端升级指南](docs/server-upgrade.md) |
+| 客户端签名更新 | [客户端升级](docs/client-update.md) |
+| 数据库初始化与维护迁移 | [数据库迁移](docs/database-migration.md) |
+| HTTP/HTTPS 自建服务 | [连接兼容](docs/http-compatibility.md)、[连接安全](docs/connection-security.md) |
+| 账号与权限 | [全局账号管理](docs/account-administration.md)、[管理员审计](docs/admin-audit.md)、[本机授权](docs/local-consent.md) |
+| 性能与画质 | [实时性能](docs/realtime-performance.md)、[流策略](docs/stream-policy.md) |
+| Android | [Android 控制端](android-controller/README.md) |
+| 研发与验收 | [商用路线](docs/commercial-readiness.md)、[历史候选验收记录](docs/verification-0.4.1.md)、[贡献规则](AGENTS.md) |
+
+候选阶段的历史记录保留用于追溯，不代表最新正式发布状态；以上正式发行与 CI 链接为当前可核对结果。
 
 ## License
 
