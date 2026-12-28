@@ -1,5 +1,13 @@
 <template>
   <div class="remote-home">
+    <header class="workspace-header">
+      <div>
+        <p class="workspace-kicker">UULink / 工作台</p>
+        <h1 class="workspace-heading">远程控制</h1>
+        <p class="workspace-subtitle">访问你有权控制的设备，或在本机授权接收远程连接。</p>
+      </div>
+      <button class="btn" @click="emit('go-settings','display')">画质设置</button>
+    </header>
     <!-- 顶部未连通服务器柔和引导条 -->
     <div
       v-if="!serverConnected"
@@ -7,13 +15,13 @@
     >
       <div class="sb-left">
         <span class="warn-dot"></span>
-        <span>尚未连接到 UULink 服务端（当前地址：<b class="mono">{{ serverUrl }}</b>）</span>
+        <span><strong>尚未连接服务器</strong><small class="mono">{{ serverUrl }}</small></span>
       </div>
       <button
         class="btn btn-primary btn-sm"
         @click="emit('go-settings', 'server')"
       >
-        前往设置填写服务器地址 →
+        配置服务器
       </button>
     </div>
 
@@ -24,7 +32,7 @@
         <div class="card-head">
           <div class="ch-title">
             <span class="accent-bar"></span>
-            <span>此设备</span>
+            <span>{{ isDesktop ? "本机设备" : "当前控制端" }}</span>
           </div>
           <span
             v-if="isDesktop && hostInfo"
@@ -45,7 +53,7 @@
             v-else
             class="badge badge-blue"
           >
-            Web 控制端
+            {{ androidShell ? 'Android 控制端' : 'Web 控制端' }}
           </span>
         </div>
 
@@ -88,9 +96,9 @@
             <button class="btn btn-sm" :class="hostInfo.agent_running?'btn-danger':'btn-primary'" @click="toggleLocalHost">{{hostInfo.agent_running?'暂停本机被控':'开启本机被控'}}</button>
             <button
               class="btn btn-sm"
-              @click="copyInvite"
+              @click="copyInvite" title="复制设备信息"
             >
-              复制设备信息
+              复制信息
             </button>
             <span
               v-if="hostInfo.rdp_enabled"
@@ -103,15 +111,16 @@
               class="btn btn-sm"
               @click="enableLocalRdp"
             >
-              开启本机 MSTSC
+              开启 MSTSC
             </button>
           </div>
         </template>
 
-        <div
-          v-else
-          class="web-host-guide"
-        >
+        <div v-else-if="isDesktop" class="web-host-guide" role="status">
+          <div class="wh-title">正在读取本机设备信息</div>
+          <p class="wh-desc">本机状态尚未确认。若一直未显示，请重新打开客户端。</p>
+        </div>
+        <div v-else class="web-host-guide">
           <div class="wh-icon">
             <svg
               viewBox="0 0 24 24"
@@ -131,12 +140,11 @@
               <path d="M8 21h8M12 17v4" />
             </svg>
           </div>
-          <div class="wh-title">网页免安装控制台</div>
-          <p class="wh-desc">
-            登录设备所属账号后，可在右侧发起<strong>网页远控</strong>。RDP 须由管理员在可信内网配置；跨账号控制须单独授权。
-          </p>
+          <div class="wh-title">{{ androidShell ? 'Android 移动控制台' : '网页免安装控制台' }}</div>
+          <p class="wh-desc" v-if="androidShell">登录设备所属账号后，可发起网页远控。当前仅支持控制电脑，不支持手机被控或 MSTSC。</p>
+          <p class="wh-desc" v-else>登录设备所属账号后，可发起网页远控。RDP 须由管理员在可信内网配置；跨账号控制须单独授权。</p>
           <div class="wh-meta">
-            <span>本机主机名：Web Browser</span>
+            <span>{{ androidShell ? 'Android · 仅控制端' : '浏览器 · 仅控制端' }}</span>
           </div>
         </div>
       </section>
@@ -148,14 +156,16 @@
             <span class="accent-bar blue"></span>
             <span>远程控制设备</span>
           </div>
-          <span class="hint-tag">{{androidShell?'Android 控制端 · 仅支持网页直控':'支持网页直控 & Windows MSTSC'}}</span>
+          <span class="hint-tag">{{androidShell?'网页直控':'网页 / MSTSC'}}</span>
         </div>
 
         <div class="connect-form">
           <div>
-            <label class="field-label">伙伴设备代码</label>
+            <label class="field-label" for="remote-device-code">对方设备代码</label>
             <input
               v-model="remoteCode"
+              id="remote-device-code"
+              autocomplete="off"
               class="input code-input mono"
               placeholder="请输入对方 8 位设备代码"
               maxlength="12"
@@ -163,7 +173,7 @@
             />
           </div>
 
-          <div class="field-label">请登录设备所属账号，跨账号远控授权功能开发中。</div>
+          <div class="connect-note">仅能连接登录账号所属、已授权的设备。跨账号远控暂不支持。</div>
           <div class="action-buttons">
             <button
               class="btn btn-primary btn-lg"
@@ -181,7 +191,7 @@
               >
                 <polygon points="5 3 19 12 5 21 5 3" />
               </svg>
-              <span>远程连接</span>
+              <span>发起远控</span>
             </button>
             <button
               v-if="!androidShell"
@@ -200,13 +210,14 @@
     <!-- 下半区：快捷画质胶囊 + 最近连接磁贴 -->
     <section class="card bottom-card">
       <div class="bc-head">
-        <div class="bc-title">画质模式与最近连接</div>
-        <div class="preset-pills">
+        <div><h2 class="bc-title">最近连接</h2><p class="workspace-subtitle">快速连接历史设备</p></div>
+        <div class="preset-pills" aria-label="默认画质模式">
           <button
             v-for="p in presets"
             :key="p.key"
             class="pill"
             :class="{ active: activePreset === p.key }"
+            :aria-pressed="activePreset === p.key"
             @click="choosePreset(p.key)"
           >
             {{ p.label }}
@@ -218,7 +229,9 @@
         v-if="!recentList.length"
         class="recent-empty"
       >
-        暂无历史连接记录，输入上方设备代码发起连接后将自动保存在此处
+        <svg viewBox="0 0 40 40" width="37" height="37" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="7" y="8" width="26" height="18" rx="3"/><path d="M14 32h12M20 26v6M17 16h6M20 13v6"/></svg>
+        <strong>暂无历史连接</strong>
+        <span>输入上方设备代码，开始你的第一次连接。</span>
       </div>
       <div
         v-else
@@ -252,11 +265,9 @@
           <div class="rt-body">
             <div class="rt-code mono">{{ formatDeviceCode(item.id) }}</div>
             <div class="rt-links">
-              <span @click.stop="quickConnectRecent(item.id)">在线连接</span>
+              <button class="recent-link" @click.stop="quickConnectRecent(item.id)">在线连接</button>
               <i v-if="!androidShell">·</i>
-              <span v-if="!androidShell" @click.stop="emit('open-mstsc', { deviceId: item.id, password: remotePwd })">
-                MSTSC
-              </span>
+              <button class="recent-link" v-if="!androidShell" @click.stop="emit('open-mstsc', { deviceId: item.id, password: remotePwd })">MSTSC</button>
             </div>
           </div>
           <button
@@ -319,8 +330,8 @@ const presets = [
 const cleanRemoteCode = computed(() => remoteCode.value.replace(/\s+/g, ''));
 
 function copyText(text: string, tip: string) {
-  navigator.clipboard?.writeText(text).catch(() => {});
-  emit('toast', tip);
+  if (!navigator.clipboard) { emit('toast', '当前环境无法自动复制，请手动复制设备代码'); return; }
+  navigator.clipboard.writeText(text).then(() => emit('toast', tip)).catch(() => emit('toast', '复制失败，请手动复制设备代码'));
 }
 
 function copyInvite() {
@@ -726,5 +737,57 @@ onUnmounted(() => {
 }
 .rt-del:hover {
   color: var(--danger);
+}
+
+.remote-home { padding: 26px 28px 36px; gap: 20px; }
+.dual-cards { gap: 18px; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.local-card,.connect-card { min-height: 272px; padding: 23px; }
+.connect-card { border-top: 3px solid var(--primary); }
+.card-head { align-items: flex-start; gap: 8px; margin-bottom: 22px; flex-wrap:wrap; }
+.ch-title { font-size: 17px; font-weight: 650; }
+.accent-bar { display:none; }
+.hint-tag { color: var(--text-3); font-weight: 500; }
+.cred-block { border: 1px solid var(--border); background:var(--bg-soft); padding: 13px 14px; }
+.cred-label { color:var(--text-2); }
+.big-code { font-size: 25px; letter-spacing: .025em; }
+.local-foot { justify-content:flex-start; flex-wrap:wrap; gap:8px; }
+.wh-icon { width:58px; height:58px; border-radius:15px; background:var(--primary-soft); }
+.wh-title { font-size:16px; }
+.wh-desc { font-size:13px; }
+.wh-meta { color:var(--text-3); background:var(--bg-soft); padding:8px 10px; width:fit-content; border:1px solid var(--border); border-radius:6px; margin-top: 5px; }
+.connect-form { gap:16px; }
+.connect-note { color:var(--text-3); font-size:12px; line-height:1.6; }
+.code-input { height:54px; letter-spacing:.02em; font-size:20px; }
+.code-input::placeholder { font-size:15px; font-weight:400; letter-spacing:0; }
+.action-buttons { gap:8px; flex-wrap: wrap; }
+.action-buttons .btn { flex-grow:1; min-width:max-content; }
+.bottom-card { padding:23px; }
+.bc-title { margin:0; font-size:16px; }
+.bc-head { align-items:flex-start; gap:10px; margin-bottom:18px; }
+.bc-head .workspace-subtitle { margin-top:4px; font-size:12px; }
+.preset-pills { gap:5px; }
+.pill { border-radius: 7px; min-height:32px; color:var(--text-2); background:#fff; font-size:11px; }
+.pill.active { color:var(--primary); }
+.recent-empty { min-height:134px; padding:24px 12px; background:var(--bg-soft); display:flex; flex-direction:column; align-items:center; justify-content:center; gap:7px; border:1px dashed var(--border-strong); }
+.recent-empty strong { color:var(--text-2); font-size:13px; }
+.recent-empty svg { color:#96abc7; }
+.recent-grid { grid-template-columns:repeat(auto-fill,minmax(min(230px,100%),1fr)); }
+.recent-tile { background:#fff; }
+.rt-icon { background:var(--primary-soft); }
+.recent-link { padding:3px 0; border:0; background:transparent; color:var(--primary); cursor:pointer; font-size:12px; }
+.rt-del { opacity:1; min-height:32px; min-width:28px; }
+.server-banner { background:#fff8ed; border-color:#f0d7b4; color:#75430d; flex-wrap:wrap; }
+.sb-left { flex-wrap:wrap; min-width:0; }
+.sb-left small { color:#875e2c; overflow-wrap:anywhere; }
+.warn-dot { flex-shrink:0; }
+@media (max-width:940px) and (min-width:701px){.remote-home{padding:22px 18px}.local-card,.connect-card{padding:17px}.hint-tag{font-size:10px}.big-code{font-size:22px}}
+@media (max-width:780px){.dual-cards{grid-template-columns:1fr}.remote-home{padding:18px 14px;gap:14px}.local-card,.connect-card,.bottom-card{padding:17px}.local-card,.connect-card{min-height:0}.connect-card{grid-row:1}.wh-desc{margin-top:8px}.card-head{margin-bottom:14px}.code-input{height:48px}.preset-pills{gap:4px}.bc-head{margin-bottom:12px}}
+@media (max-height:700px) and (min-width:781px){
+  .remote-home{padding:19px 22px 25px;gap:14px}
+  .local-card,.connect-card,.bottom-card{padding:17px}
+  .card-head{margin-bottom:14px}
+  .cred-block{padding:10px 12px;margin-bottom:8px}
+  .local-foot{gap:6px}
+  .recent-empty{min-height:105px;padding:13px}
 }
 </style>

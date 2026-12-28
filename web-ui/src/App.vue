@@ -3,6 +3,7 @@
     <!-- 顶部无边框标题栏（Tauri 桌面端显示窗口控制按钮，Web 端显示清爽顶栏） -->
     <header
       class="uu-titlebar"
+      :class="{ desktop: isDesktop }"
       data-tauri-drag-region
       @mousedown="onTitlebarMouseDown"
       @dblclick="onTitlebarDblClick"
@@ -33,7 +34,7 @@
             <path d="M9.5 10.5l2 2 3.5-4" />
           </svg>
         </div>
-        <span class="uu-brand-text">{{ brandName }}</span>
+        <span class="uu-brand-text">{{ brandName }}</span><span class="titlebar-context" v-if="!isDesktop">远程工作空间</span>
       </div>
 
       <div class="tb-right">
@@ -41,13 +42,14 @@
         <button
           class="server-pill"
           title="点击配置自建服务器地址"
+          :aria-label="(serverConnected ? '服务器已连接：' : '服务器未连接：') + serverShortLabel"
           @click="goSettings('server')"
         >
           <span
             class="dot"
             :class="serverConnected ? 'dot-green' : 'dot-gray'"
           ></span>
-          <span class="mono">{{ serverShortLabel }}</span><span v-if="plaintextServer" class="http-indicator" title="HTTP 明文，建议 HTTPS 或可信 VPN">HTTP 明文</span>
+          <span class="server-state">{{ serverConnected ? '已连接' : '未连接' }}</span><span class="mono">{{ serverShortLabel }}</span><span v-if="plaintextServer" class="http-indicator" title="HTTP 明文，建议 HTTPS 或可信 VPN">HTTP 明文</span>
         </button>
 
         <template v-if="isDesktop">
@@ -136,9 +138,10 @@
     >
       <aside class="uu-rail">
         <!-- 顶部用户头像 / 登录入口 -->
-        <div
+        <button
+          type="button"
           class="user-box"
-          :title="currentUser ? `${currentUser.username}（点击切换或退出）` : '点击登录账号'"
+          :title="currentUser ? `${currentUser.username}（查看我的设备）` : '点击登录账号'"
           @click="handleUserBoxClick"
         >
           <div
@@ -147,16 +150,19 @@
           >
             {{ currentUser ? currentUser.username.slice(0, 1).toUpperCase() : '登' }}
           </div>
-          <div class="u-name">
-            {{ currentUser ? currentUser.username : '未登录' }}
-          </div>
-        </div>
+          <span class="user-copy">
+            <span class="u-name" :title="currentUser?.username">{{ currentUser ? currentUser.username : '登录账号' }}</span>
+            <small class="u-role">{{ currentUser ? (currentUser.role === 'admin' ? '全局管理员' : '普通用户') : '同步我的设备' }}</small>
+          </span>
+        </button>
 
         <!-- 主导航项 -->
-        <nav class="rail-nav">
+        <nav class="rail-nav" aria-label="主导航">
+          <div class="rail-label">工作空间</div>
           <button
             class="rail-item"
             :class="{ active: activeTab === 'remote' }"
+            :aria-current="activeTab === 'remote' ? 'page' : undefined"
             @click="activeTab = 'remote'"
           >
             <svg
@@ -182,6 +188,7 @@
           <button
             class="rail-item"
             :class="{ active: activeTab === 'devices' }"
+            :aria-current="activeTab === 'devices' ? 'page' : undefined"
             @click="activeTab = 'devices'"
           >
             <svg
@@ -225,6 +232,7 @@
           <button
             class="rail-item"
             :class="{ active: activeTab === 'settings' }"
+            :aria-current="activeTab === 'settings' ? 'page' : undefined"
             @click="goSettings('server')"
           >
             <svg
@@ -251,6 +259,7 @@
             v-if="currentUser?.role === 'admin'"
             class="rail-item"
             :class="{ active: activeTab === 'admin' }"
+            :aria-current="activeTab === 'admin' ? 'page' : undefined"
             @click="activeTab = 'admin'"
           >
             <svg
@@ -263,11 +272,12 @@
             >
               <path d="M12 2L3 7v6c0 5.25 3.82 10.15 9 11 5.18-.85 9-5.75 9-11V7l-9-5z" />
             </svg>
-            <span>管理台</span>
+            <span>管理后台</span>
           </button>
         </nav>
 
         <div class="rail-foot">
+          <span class="rail-version">服务端 {{ serverConnected ? 'v'+serverVersion : '未连接' }}</span>
           <button
             v-if="currentUser"
             class="logout-mini"
@@ -338,7 +348,7 @@
       <div class="modal-box">
         <h3 class="modal-title">Windows MSTSC 原生远程连接</h3>
         <p class="modal-desc">
-          已为设备 <b class="mono">{{ formatDeviceCode(mstscModal.deviceId) }}</b> 建立专属加密转发端口，享受微软原生 RDP 矢量清晰度与极低延迟。
+          为设备 <b class="mono">{{ formatDeviceCode(mstscModal.deviceId) }}</b> 建立原生 RDP 连接。只在已配置且可信的私有网络中使用。
         </p>
 
         <div
@@ -874,4 +884,57 @@ onUnmounted(()=>{if(localHostTimer)clearInterval(localHostTimer);});
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 }
 @media(max-width:700px){.uu-shell{height:100dvh}.uu-titlebar{height:46px;padding-left:12px}.tb-right{min-width:0}.server-pill{max-width:135px;overflow:hidden}.server-pill .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.uu-main{flex-direction:column}.uu-content{min-height:0;height:auto;overflow:auto}.uu-rail{order:2;min-width:0;width:100%;flex-direction:row;padding:6px 8px max(6px,env(safe-area-inset-bottom));border-right:0;border-top:1px solid var(--border);flex-shrink:0}.user-box{margin:0 7px 0 0;flex-shrink:0}.avatar{width:30px;height:30px}.u-name{max-width:42px;font-size:10px}.rail-nav{flex-direction:row;gap:3px;min-width:0}.rail-item{font-size:11px;padding:8px 3px;min-width:0}.rail-foot{padding:0 0 0 5px}.logout-mini{min-height:36px}.uu-toast{bottom:85px;width:max-content;max-width:92vw}}
+
+/* Desktop app shell and responsive bottom navigation. */
+.uu-titlebar { height: 56px; padding: 0 20px; }
+.uu-titlebar.desktop { height: 40px; padding: 0 0 0 14px; }
+.tb-left { gap: 10px; min-width: 0; }
+.uu-logo { width: 30px; height: 30px; border-radius: 8px; background: var(--primary); flex-shrink: 0; }
+.desktop .uu-logo { width: 25px; height: 25px; }
+.uu-brand-text { font-size: 15px; letter-spacing: -.015em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.titlebar-context { padding-left: 12px; border-left: 1px solid var(--border); font-size: 12px; color: var(--text-3); white-space: nowrap; }
+.server-pill { height: 30px; font-size: 12px; padding: 0 11px; gap: 8px; }
+.server-state { font-weight: 600; white-space: nowrap; }
+.server-pill .mono { max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.uu-rail { width: 198px; min-width: 198px; padding: 16px 12px; align-items: stretch; }
+.user-box { display: flex; align-items: center; flex-direction: row; gap: 10px; margin: 0 0 24px; padding: 10px 8px; width: 100%; background: var(--bg-soft); border: 1px solid var(--border); border-radius: 10px; text-align: left; }
+.user-box:hover { border-color: var(--border-strong); }
+.avatar { width: 36px; height: 36px; flex-shrink: 0; border-radius: 9px; background: #e4eaf4; color: #3f5679; }
+.avatar.logged { border: 0; background: var(--primary-soft); color: var(--primary); }
+.user-copy { display:flex; flex-direction: column; gap: 3px; min-width: 0; }
+.u-name { display: block; font-size: 13px; color: var(--text-1); font-weight: 650; max-width: 110px; overflow: hidden; text-overflow: ellipsis; }
+.u-role { font-size: 11px; color: var(--text-3); white-space: nowrap; }
+.rail-label { padding: 0 10px 6px; font-size: 11px; font-weight: 600; letter-spacing: .08em; color: var(--text-3); }
+.rail-nav { gap: 4px; }
+.rail-item { display: flex; flex-direction: row; justify-content: flex-start; gap: 12px; padding: 11px 12px; font-size: 14px; border: 1px solid transparent; border-radius: 8px; }
+.rail-item svg { width: 18px; height: 18px; flex-shrink: 0; }
+.rail-item.active { border-color: #d7e5ff; }
+.rail-foot { display:flex; flex-direction: column; align-items: flex-start; gap: 12px; padding: 12px 8px 2px; border-top: 1px solid var(--border); }
+.rail-version { font-size: 11px; color: var(--text-3); }
+.logout-mini { font-size: 12px; padding: 0; }
+.uu-content { min-height: 0; }
+.host-visible { flex-wrap: wrap; }
+.uu-toast { border-radius: 10px; min-width: 150px; max-width: min(520px, 92vw); white-space: normal; text-align: center; }
+@media (min-width:701px) and (max-width:1090px) {
+  .uu-rail { width: 166px; min-width:166px; padding: 14px 10px; }
+  .u-name { max-width: 82px; }
+}
+@media (max-width:700px) {
+  .uu-titlebar, .uu-titlebar.desktop { padding-left:12px; padding-right:8px; height: 46px; }
+  .titlebar-context, .server-state { display:none; }
+  .uu-brand-text { max-width: 150px; }
+  .uu-rail { min-width:0; width:100%; flex-direction:row; align-items:center; padding:5px 7px max(5px,env(safe-area-inset-bottom)); }
+  .user-box { display:flex; flex-direction:column; gap:3px; margin:0 5px 0 0; padding:5px 3px; width:56px; min-width:0; border:0; background:transparent; }
+  .user-copy { text-align:center; }
+  .u-role,.rail-label,.rail-version { display:none; }
+  .u-name { max-width:52px;font-size:10px; }
+  .avatar { width:28px;height:28px; }
+  .rail-nav { gap: 2px; }
+  .rail-item { flex-direction:column; gap:4px; padding:7px 2px; justify-content:center; font-size:11px; }
+  .rail-item svg { width:19px; height:19px; }
+  .rail-foot { padding:0 0 0 4px; border:0; }
+  .logout-mini { padding:0 4px; }
+  .server-pill { max-width: 168px; gap:5px; margin-right:0; padding:0 7px; }
+  .uu-content { overflow: hidden; }
+}
 </style>

@@ -1,33 +1,19 @@
 <template>
   <div class="devlist-page">
-    <div class="top-bar">
-      <div class="tb-left">
-        <h2>设备列表</h2>
-        <template v-if="currentUser">
-          <span class="badge badge-online">{{ onlineCount }} 台在线</span>
-          <span class="badge badge-offline">共 {{ devices.length }} 台</span>
-        </template>
-      </div>
-      <div
-        v-if="currentUser"
-        class="tb-right"
-      >
-        <input
-          v-model="keyword"
-          class="input"
-          style="width: 220px; height: 34px"
-          placeholder="搜索设备备注 / 主机名 / 代码"
-        />
-        <button
-          class="btn btn-sm"
-          style="height: 34px"
-          @click="loadDevices"
-        >
-          刷新列表
+    <header class="workspace-header devices-header">
+      <div><p class="workspace-kicker">UULink / 工作空间</p><h1 class="workspace-heading">我的设备</h1><p class="workspace-subtitle">管理当前账号下的设备，便捷发起已授权远控。</p></div>
+      <button v-if="currentUser" class="btn" :disabled="loading" @click="loadDevices">{{ loading ? '刷新中…' : '刷新列表' }}</button>
+    </header>
+    <div v-if="currentUser" class="device-toolbar">
+      <div class="device-filters" aria-label="设备状态">
+        <button v-for="filter of filters" :key="filter.key" class="filter-chip" :class="{selected:statusFilter===filter.key}" :aria-pressed="statusFilter===filter.key" @click="statusFilter=filter.key">
+          {{filter.label}} <span v-if="loaded && !loadError">{{filter.key==='all'?devices.length:filter.key==='online'?onlineCount:devices.length-onlineCount}}</span>
         </button>
       </div>
+      <input v-model="keyword" class="input device-search" aria-label="搜索设备" placeholder="搜索备注 / 主机名 / 设备代码" />
     </div>
-
+    <div v-if="currentUser && loadError" class="device-error" role="alert">{{loadError}}。{{loaded?'下方为上次成功读取的数据。':'设备状态尚未确认。'}}</div>
+    <div v-if="currentUser && !loaded && !loadError" class="card login-guide" role="status"><h3>正在加载设备…</h3><p>请稍候，正在读取账号下的设备列表。</p></div>
     <!-- 未登录状态商用引导卡 -->
     <div
       v-if="!currentUser"
@@ -72,16 +58,16 @@
 
     <!-- 已登录无设备 -->
     <div
-      v-else-if="!filteredDevices.length"
+      v-else-if="loaded && !filteredDevices.length"
       class="card login-guide"
     >
-      <h3>{{ keyword ? '没有找到匹配的设备' : '当前账号下暂无已绑定设备' }}</h3>
-      <p>在被控电脑安装 UULink 客户端（1.9MB），在设置中填入本服务器地址并登录当前账号，设备将自动显示在此列表。</p>
+      <h3>{{ keyword || statusFilter!=='all' ? '没有找到匹配的设备' : '当前账号下暂无已绑定设备' }}</h3>
+      <p>{{ keyword || statusFilter!=='all' ? '尝试更换搜索词或状态筛选。' : '在被控电脑安装 UULink 客户端，登录当前账号并明确授权本机被控后，即可在此查看设备。' }}</p>
     </div>
 
     <!-- 设备卡片网格 -->
     <div
-      v-else
+      v-else-if="loaded"
       class="device-wall"
     >
       <div
@@ -130,11 +116,12 @@
           </div>
         </div>
 
+        <div class="dev-status"><span class="badge" :class="dev.online&&!loadError?'badge-online':'badge-offline'"><span class="dot" :class="dev.online&&!loadError?'dot-green':'dot-gray'"></span>{{loadError?'状态未确认':dev.online?'在线':'离线'}}</span></div>
         <div class="di-foot">
           <button
             class="btn btn-primary btn-sm"
             style="flex: 1.15"
-            :disabled="!dev.online"
+            :disabled="!dev.online || !!loadError"
             @click="emit('open-remote', { deviceId: dev.device_id, password: '', openFiles: false })"
           >
             远程控制
@@ -143,14 +130,14 @@
             v-if="!androidShell"
             class="btn btn-mstsc btn-sm"
             style="flex: 1"
-            :disabled="!dev.online"
+            :disabled="!dev.online || !!loadError"
             @click="emit('open-mstsc', { deviceId: dev.device_id, password: '' })"
           >
             MSTSC 直连
           </button>
           <button
             class="btn btn-sm"
-            :disabled="!dev.online"
+            :disabled="!dev.online || !!loadError"
             v-if="!androidShell"
             title="远程文件传输"
             @click="emit('open-remote', { deviceId: dev.device_id, password: '', openFiles: true })"
@@ -160,6 +147,7 @@
           <button
             class="btn btn-sm btn-ghost"
             title="修改备注"
+            :disabled="!!loadError"
             @click="editRemark(dev)"
           >
             备注
@@ -168,6 +156,7 @@
             class="btn btn-sm btn-ghost"
             style="color: var(--danger)"
             title="移除设备"
+            :disabled="!!loadError"
             @click="deleteDevice(dev)"
           >
             移除
@@ -202,52 +191,65 @@ const emit = defineEmits<{
 
 const devices = ref<DeviceItem[]>([]);
 const keyword = ref('');
+const statusFilter = ref('all');
+const filters = [{key:'all',label:'全部'},{key:'online',label:'在线'},{key:'offline',label:'离线'}];
+const loading=ref(false),loaded=ref(false),loadError=ref('');
+let requestId=0;
 let timer: number | undefined;
 
 const onlineCount = computed(() => devices.value.filter((d) => d.online).length);
 const filteredDevices = computed(() => {
   const kw = keyword.value.trim().toLowerCase();
-  if (!kw) return devices.value;
   return devices.value.filter(
-    (d) =>
-      d.device_id.toLowerCase().includes(kw) ||
+    (d) => (statusFilter.value==='all'||(statusFilter.value==='online'?d.online:!d.online)) &&
+      (!kw || d.device_id.toLowerCase().includes(kw) ||
       d.name.toLowerCase().includes(kw) ||
-      (d.remark || '').toLowerCase().includes(kw)
+      (d.remark || '').toLowerCase().includes(kw))
   );
 });
 
 async function loadDevices() {
-  if (!props.currentUser) {
-    devices.value = [];
-    return;
-  }
+  if (!props.currentUser || loading.value) return;
+  const id = ++requestId;
+  loading.value=true;
   try {
     const res = await apiRequest<{ devices: DeviceItem[] }>('/api/devices');
+    if(id!==requestId)return;
     devices.value = res.devices || [];
-  } catch {
-    // silent refresh
+    loaded.value=true;loadError.value='';
+  } catch(e:any) {
+    if(id===requestId)loadError.value=e.message||'设备列表读取失败';
+  } finally {
+    if(id===requestId)loading.value=false;
   }
 }
 
 async function editRemark(dev: DeviceItem) {
   const next = window.prompt('修改设备备注名称（如：办公室主力机）', dev.remark || dev.name);
   if (next === null) return;
-  await apiRequest(`/api/devices/${encodeURIComponent(dev.device_id)}`, {
-    method: 'PATCH',
-    body: JSON.stringify({ remark: next.trim() }),
-  });
-  emit('toast', '设备备注已更新');
-  await loadDevices();
+  try {
+    await apiRequest(`/api/devices/${encodeURIComponent(dev.device_id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ remark: next.trim() }),
+    });
+    emit('toast', '设备备注已更新');
+    await loadDevices();
+  }catch(e:any){emit('toast', e.message||'设备备注修改失败');}
 }
 
 async function deleteDevice(dev: DeviceItem) {
   if (!window.confirm(`确定从列表移除设备「${dev.remark || dev.name}」吗？`)) return;
-  await apiRequest(`/api/devices/${encodeURIComponent(dev.device_id)}`, { method: 'DELETE' });
-  emit('toast', '已移除设备');
-  await loadDevices();
+  try{
+    await apiRequest(`/api/devices/${encodeURIComponent(dev.device_id)}`, { method: 'DELETE' });
+    emit('toast', '已移除设备');
+    await loadDevices();
+  }catch(e:any){emit('toast',e.message||'移除设备失败');}
 }
 
-watch(() => props.currentUser, loadDevices);
+watch(() => props.currentUser, () => {
+  ++requestId; loading.value=false; loaded.value=false; loadError.value=''; devices.value=[]; statusFilter.value='all';
+  void loadDevices();
+});
 
 onMounted(() => {
   loadDevices();
@@ -255,6 +257,7 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  ++requestId;
   if (timer) clearInterval(timer);
 });
 </script>
@@ -399,4 +402,30 @@ onUnmounted(() => {
   padding-top: 12px;
   border-top: 1px solid var(--border);
 }
+
+.devlist-page{padding:26px 28px 34px}
+.devices-header{margin-bottom:22px}
+.device-toolbar{display:flex; align-items:center; justify-content:space-between; gap:12px; flex-wrap:wrap; margin-bottom:18px}
+.device-filters{display:flex; gap:4px; background:#fff; border:1px solid var(--border); padding:4px; border-radius:9px; min-width:0}
+.filter-chip{border:1px solid transparent; border-radius:6px; color:var(--text-2); background:transparent; padding:7px 10px; font-size:13px; cursor:pointer; white-space:nowrap}
+.filter-chip span{font-size:11px; padding:2px 5px; background:var(--bg-soft); color:var(--text-3); border-radius:4px; margin-left:3px}
+.filter-chip.selected{background:var(--primary-soft); color:var(--primary); border-color:#d7e5ff; font-weight:600}
+.filter-chip.selected span{color:var(--primary); background:#fff}
+.device-search{max-width:290px}
+.device-error{margin:0 0 16px;padding:12px 14px; background:#fff2f2; color:var(--danger); border:1px solid #f4d1d7; border-radius:9px; font-size:13px}
+.login-guide{margin:24px auto 0;max-width:600px}
+.device-wall{grid-template-columns:repeat(auto-fill,minmax(min(350px,100%),1fr));gap:16px}
+.dev-item{padding:18px;gap:12px}
+.dev-item:hover{transform:none;box-shadow:0 4px 15px rgba(32,58,105,.055)}
+.dev-item.is-offline{opacity:1}
+.dev-item.is-offline .pc-avatar{background:var(--bg-soft);color:var(--text-3)}
+.dev-item.is-offline .status-corner{background:#9cabbc}
+.status-corner.on{background:#159462}
+.di-name-row{flex-wrap:wrap}
+.di-name{max-width:100%}
+.di-meta{flex-wrap:wrap}
+.di-foot{flex-wrap:wrap}
+.di-foot .btn{flex-grow:1}
+.dev-status{display:flex;justify-content:flex-start}
+@media (max-width:780px){.devlist-page{padding:18px 14px}.devices-header{margin-bottom:14px}.device-search{max-width:none}.device-toolbar{gap:9px}.login-guide{padding:25px 16px;margin-top:18px}.login-guide>div:last-child{flex-wrap:wrap}.dev-item{padding:15px}.device-filters{max-width:100%;overflow:auto}}
 </style>

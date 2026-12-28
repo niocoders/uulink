@@ -3,7 +3,7 @@
     class="modal-mask"
     @click.self="emit('close')"
   >
-    <div class="modal-box auth-modal">
+    <div class="modal-box auth-modal" role="dialog" aria-modal="true" aria-label="账号登录或注册" ref="dialog" @keydown="onDialogKeydown">
       <div class="am-head">
         <div class="am-brand">
           <div class="am-logo">
@@ -30,11 +30,12 @@
           </div>
           <div>
             <div class="am-title">{{ brandName }}</div>
-            <div class="am-sub">登录账号后自动同步多端设备列表并支持免密直连</div>
+            <div class="am-sub">登录你的账号，管理已授权设备</div>
           </div>
         </div>
         <button
           class="close-x"
+          aria-label="关闭登录窗口"
           @click="emit('close')"
         >
           ✕
@@ -62,18 +63,22 @@
       <p v-if="plaintext" class="am-err">当前服务器使用 HTTP 明文连接。登录与远控数据可能被读取，请仅在可信网络使用。</p>
       <div class="am-form">
         <div>
-          <label class="field-label">用户名</label>
+          <label class="field-label" for="auth-user">用户名</label>
           <input
             v-model="username"
+            id="auth-user"
+            autocomplete="username"
             class="input"
             placeholder="请输入账号名"
             @keyup.enter="submit"
           />
         </div>
         <div>
-          <label class="field-label">登录密码</label>
+          <label class="field-label" for="auth-password">登录密码</label>
           <input
             v-model="password"
+            id="auth-password"
+            :autocomplete="tab==='register'?'new-password':'current-password'"
             type="password"
             class="input"
             placeholder="请输入密码"
@@ -112,7 +117,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, ref, onMounted, onUnmounted } from 'vue';
 import { apiRequest, getServerBaseUrl, needsHttpConsent, setToken, type UserInfo } from '../api';
 
 const props = defineProps<{
@@ -130,6 +135,22 @@ const tab = ref<'login' | 'register'>('login');
 const username = ref('');
 const password = ref('');
 const busy = ref(false);
+const dialog = ref<HTMLDivElement|null>(null);
+let returnFocus: HTMLElement | null=null;
+onMounted(()=>{
+  returnFocus=document.activeElement instanceof HTMLElement?document.activeElement:null;
+  dialog.value?.querySelector<HTMLInputElement>('#auth-user')?.focus();
+});
+onUnmounted(()=>{if(returnFocus?.isConnected)returnFocus.focus();});
+function onDialogKeydown(event:KeyboardEvent){
+  if(event.key==='Escape'){event.preventDefault();emit('close');return;}
+  if(event.key!=='Tab'||!dialog.value)return;
+  const controls=Array.from(dialog.value.querySelectorAll<HTMLElement>('button:not([disabled]),input:not([disabled]),a[href]'));
+  if(!controls.length)return;
+  const first=controls[0],last=controls[controls.length-1];
+  if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+  else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+}
 const err = ref('');
 
 const serverLabel = computed(() => getServerBaseUrl());
@@ -267,4 +288,14 @@ void props;
 .am-foot a:hover {
   text-decoration: underline;
 }
+
+.am-logo{background:var(--primary);box-shadow:none}
+.am-head{gap:10px}
+.am-sub{line-height:1.5}
+.am-tabs{border:1px solid var(--border)}
+.am-tab{min-height:36px}
+.am-foot{flex-wrap:wrap;gap:10px;overflow-wrap:anywhere}
+.close-x{min-width:32px;min-height:32px;border-radius:7px}
+.close-x:hover{background:var(--bg-soft)}
+@media(max-width:480px){.auth-modal{padding:19px}.am-head{gap:8px}.am-logo{width:36px;height:36px}}
 </style>

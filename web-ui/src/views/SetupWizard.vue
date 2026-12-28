@@ -453,4 +453,14 @@ async function handleSubmit() {
   color: var(--text-3);
   flex: 1;
 }
+
+.wizard-bg{background:var(--bg-base);align-items:flex-start;padding:36px 16px}
+.wizard-card{margin:auto 0;box-shadow:var(--shadow);border-radius:var(--radius)}
+.logo-badge{background:var(--primary);box-shadow:none}
+.wizard-head{align-items:flex-start}
+.wizard-head h1{font-size:23px}
+.wizard-head p{font-size:13px;line-height:1.6}
+.mode-tabs{border:1px solid var(--border)}
+.test-bar{flex-wrap:wrap}
+@media(max-width:700px){.wizard-bg{padding:15px 12px}.wizard-card{padding:20px 17px;margin:0}.field-row{grid-template-columns:1fr}.wizard-foot{align-items:stretch}.hint{flex:1 1 100%}.wizard-foot .btn{width:100%}.wizard-head h1{font-size:19px}}
 </style>

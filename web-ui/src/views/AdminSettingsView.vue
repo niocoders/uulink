@@ -1,34 +1,70 @@
 <template>
   <div class="admin-wrap">
-    <header class="admin-head">
-      <div><span class="eyebrow">UULINK · OPERATOR</span><h2>全局管理后台</h2><p>平台运行状态、用户、设备及配置管理</p></div>
-      <button class="btn btn-primary" :disabled="loading" @click="loadAll">{{ loading ? '刷新中…' : '刷新数据' }}</button>
-    </header>
-    <div v-if="loadError" class="notice error">{{ loadError }} · 不将未读取的数据视为正常</div>
-    <nav class="tabs">
-      <button v-for="t in tabs" :key="t.id" class="btn" :class="{selected: tab === t.id}" @click="tab = t.id">{{ t.label }}</button>
-    </nav>
-    <section v-if="tab === 'overview'">
-      <div class="stat-grid">
-        <div class="card stat-card"><span>在线设备</span><strong>{{ loaded ? overview.online_hosts : '—' }}</strong><small>当前注册 {{ loaded ? overview.total_devices : '—' }} 台</small></div>
-        <div class="card stat-card"><span>活跃会话</span><strong>{{ loaded ? overview.active_sessions : '—' }}</strong><small>实时连接控制端</small></div>
-        <div class="card stat-card"><span>用户总数</span><strong>{{ loaded ? overview.total_users : '—' }}</strong><small>全局用户与角色</small></div>
-        <div class="card stat-card"><span>运行时长</span><strong>{{ loaded ? uptime : '—' }}</strong><small>服务端 v{{ overview.version || '—' }}</small></div>
+    <header class="admin-head workspace-header">
+      <div><p class="workspace-kicker">UULink / 管理空间</p><h1 class="workspace-heading">全局管理后台</h1><p class="workspace-subtitle">一站式管理平台状态、用户、设备及服务配置</p></div>
+      <div class="admin-actions">
+        <span class="refresh-label" v-if="refreshed">刷新于 {{ refreshed }}</span>
+        <button class="btn" :disabled="loading" @click="loadAll">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 5v6h-6"/></svg>
+          {{ loading ? '刷新中…' : '刷新数据' }}
+        </button>
       </div>
-      <div class="card detail"><h3>系统状态</h3><dl><div><dt>服务版本</dt><dd>{{ overview.version || '未确认' }}</dd></div><div><dt>实际数据库</dt><dd>{{ overview.db_mode.toUpperCase() }}</dd></div><div><dt>数据最近刷新</dt><dd>{{ refreshed || '尚未成功读取' }}</dd></div><div><dt>注册策略</dt><dd>{{ cfg.allow_register ? '允许注册' : '仅管理员策略' }}</dd></div></dl><p class="muted">全局管理权限与跨账号远控授权分离。未经单独授权，不允许接管其他用户的设备。</p></div>
+    </header>
+    <div v-if="loadError" class="notice error" role="alert">{{ loadError }} · 数据未确认，请重新刷新。</div>
+    <nav class="tabs" aria-label="全局管理">
+      <button v-for="t in tabs" :key="t.id" class="admin-tab" :class="{selected: tab === t.id}" :aria-current="tab===t.id?'page':undefined" @click="tab = t.id">{{ t.label }}</button>
+    </nav>
+    <section v-if="tab === 'overview'" class="overview-layout">
+      <div class="stat-grid">
+        <div class="card stat-card">
+          <div class="stat-label"><span class="stat-icon devices-icon"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg></span><span>在线设备</span></div>
+          <strong class="mono">{{ loaded ? overview.online_hosts : '—' }}</strong><small>当前注册 {{ loaded ? overview.total_devices : '—' }} 台</small>
+        </div>
+        <div class="card stat-card">
+          <div class="stat-label"><span class="stat-icon session-icon"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 12h4l3-6 4 12 3-6h4" stroke-linejoin="round"/></svg></span><span>活跃会话</span></div>
+          <strong class="mono">{{ loaded ? overview.active_sessions : '—' }}</strong><small>当前实时控制连接</small>
+        </div>
+        <div class="card stat-card">
+          <div class="stat-label"><span class="stat-icon users-icon"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="8" r="3"/><path d="M3 20v-3a6 6 0 0 1 12 0v3M16 5a3 3 0 1 1 0 6M18 14a5 5 0 0 1 3 5v1"/></svg></span><span>用户总数</span></div>
+          <strong class="mono">{{ loaded ? overview.total_users : '—' }}</strong><small>全站已创建账号</small>
+        </div>
+        <div class="card stat-card">
+          <div class="stat-label"><span class="stat-icon uptime-icon"><svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg></span><span>运行时长</span></div>
+          <strong>{{ loaded ? uptime : '—' }}</strong><small>服务端 v{{ loaded && overview.version ? overview.version : '—' }}</small>
+        </div>
+      </div>
+      <div class="overview-grid">
+        <div class="card detail fleet-card">
+          <div class="section-head"><h2>设备状态</h2><button class="btn btn-sm" @click="tab='devices'">查看设备 →</button></div>
+          <p class="muted">已登记设备的实时在线比例</p>
+          <template v-if="onlinePercentage!==null">
+            <div class="fleet-number mono">{{ onlinePercentage }}<small>%</small><span>在线率</span></div>
+            <div class="fleet-meter" role="progressbar" aria-label="设备在线率" :aria-valuenow="onlinePercentage" aria-valuemin="0" aria-valuemax="100"><div :style="{width:onlinePercentage+'%'}"></div></div>
+            <div class="fleet-legend"><span><i class="dot dot-green"></i> 在线 <b>{{ overview.online_hosts }}</b></span><span><i class="dot dot-gray"></i> 离线 <b>{{ overview.total_devices-overview.online_hosts }}</b></span></div>
+          </template>
+          <p v-else class="fleet-empty">{{ loaded && overview.total_devices === 0 ? '暂无已登记设备' : '暂无法计算在线比例' }}</p>
+          <div class="fleet-foot">活跃连接并不等同于已传输画面，请以具体连接状态为准。</div>
+        </div>
+        <div class="card detail system-card">
+          <div class="section-head"><h2>系统信息</h2><span class="badge" :class="loaded?'badge-online':'badge-offline'">{{ loaded ? '数据已读取' : loading ? '读取中' : '未确认' }}</span></div>
+          <dl><div><dt>服务版本</dt><dd>{{ loaded ? (overview.version || '未确认') : '未确认' }}</dd></div><div><dt>实际数据库</dt><dd>{{ loaded ? overview.db_mode.toUpperCase() : '未确认' }}</dd></div><div><dt>数据最近刷新</dt><dd>{{ refreshed || '尚未成功读取' }}</dd></div><div><dt>注册策略</dt><dd>{{ loaded ? (cfg.allow_register ? '允许注册' : '关闭自助注册') : '未确认' }}</dd></div></dl>
+          <div class="section-head system-foot"><button class="btn btn-sm" @click="tab='database'">数据库</button><button class="btn btn-sm" @click="tab='update'">系统更新</button></div>
+        </div>
+      </div>
+      <div class="notice authority-note"><strong>权限与安全</strong><span>全局管理权限与跨账号远控授权分离。未经单独授权，不允许接管其他用户的设备。</span></div>
     </section>
     <section v-else-if="tab === 'devices'" class="card detail">
-      <div class="section-head"><h3>全站设备</h3><input v-model="query" class="input search" aria-label="搜索设备" placeholder="搜索设备、备注或系统"/></div>
+      <div class="section-head"><div><h3>全站设备</h3><p class="muted">{{ loaded ? '共 '+allDevices.length+' 台 · '+filteredDevices.length+' 台匹配' : '设备数据未确认' }}</p></div><input v-model="query" class="input search" aria-label="搜索设备" placeholder="搜索设备、备注或系统"/></div>
       <div class="table-wrap"><table><thead><tr><th>状态</th><th>设备代码</th><th>名称</th><th>归属</th><th>系统</th><th>最后上线</th></tr></thead><tbody>
-      <tr v-for="d in filteredDevices" :key="d.device_id"><td><span :class="['badge',d.online?'badge-online':'badge-offline']">{{ d.online ? '在线' : '离线' }}</span></td><td class="mono">{{formatDeviceCode(d.device_id)}}</td><td>{{d.remark || d.name}}</td><td>{{d.owner_id ?? '未绑定'}}</td><td>{{d.os}}</td><td>{{formatDate(d.last_seen)}}</td></tr>
-      <tr v-if="!filteredDevices.length"><td colspan="6" class="muted">{{loaded?'没有符合条件的设备':'尚未加载数据'}}</td></tr></tbody></table></div>
+      <tr v-for="d in loaded ? filteredDevices : []" :key="d.device_id"><td><span :class="['badge',d.online?'badge-online':'badge-offline']">{{ d.online ? '在线' : '离线' }}</span></td><td class="mono">{{formatDeviceCode(d.device_id)}}</td><td>{{d.remark || d.name}}</td><td>{{d.owner_id ?? '未绑定'}}</td><td>{{d.os}}</td><td>{{formatDate(d.last_seen)}}</td></tr>
+      <tr v-if="!loaded || !filteredDevices.length"><td colspan="6" class="muted">{{loaded?'没有符合条件的设备':'尚未加载数据'}}</td></tr></tbody></table></div>
     </section>
     <section v-else-if="tab === 'users'" class="card detail">
-      <div class="section-head"><h3>用户与角色</h3><input v-model="userQuery" class="input search" aria-label="搜索用户" placeholder="搜索账号或角色"/></div>
-      <form class="cfg-grid" @submit.prevent="createAccount" autocomplete="off" style="margin:12px 0">
+      <div class="section-head"><div><h3>用户与角色</h3><p class="muted">{{ loaded ? '共 '+allUsers.length+' 个账号 · '+filteredUsers.length+' 个匹配' : '用户数据未确认' }}</p></div><input v-model="userQuery" class="input search" aria-label="搜索用户" placeholder="搜索账号或角色"/></div>
+      <form class="cfg-grid create-account" @submit.prevent="createAccount" autocomplete="off" style="margin:12px 0">
         <label>新用户账号<input class="input" v-model="newUsername" autocomplete="off" required maxlength="64" placeholder="3–64 位"/></label>
         <label>初始密码<input class="input" v-model="newPassword" type="password" autocomplete="new-password" required minlength="12" maxlength="128"/></label>
-        <button class="btn btn-primary" type="submit" :disabled="userBusy">创建普通账号</button>
+        <button class="btn btn-primary" type="submit" :disabled="userBusy || !loaded">创建普通账号</button>
       </form>
       <p class="muted">管理员账号受保护。普通账户停用、启用、重置密码会使旧登录失效；设备需先离线。</p>
       <p v-if="userError" class="notice error">{{ userError }}</p>
@@ -36,8 +72,8 @@
         <label>重置 {{resetTarget.username}} 的密码<input class="input" type="password" autocomplete="new-password" v-model="resetPassword" required minlength="12" maxlength="128"/></label>
         <div><button class="btn btn-primary" type="submit" :disabled="userBusy">确认重置</button> <button class="btn" type="button" @click="resetTarget=null; resetPassword=''">取消</button></div></form>
       <div class="table-wrap"><table><thead><tr><th>ID</th><th>账号</th><th>权限角色</th><th>状态</th><th>创建日期</th><th>操作</th></tr></thead><tbody>
-      <tr v-for="u in filteredUsers" :key="u.id"><td>{{u.id}}</td><td>{{u.username}}</td><td><span :class="['badge',u.role === 'admin' ? 'badge-online' : 'badge-offline']">{{u.role === 'admin' ? '全局管理员' : '普通用户'}}</span></td><td><span :class="['badge',u.auth_epoch<0?'badge-offline':'badge-online']">{{u.auth_epoch<0?'停用':'启用'}}</span></td><td>{{formatDate(u.created_at)}}</td><td><template v-if="u.role==='user'"><button class="btn btn-sm" :disabled="userBusy" @click="changeAccount(u,u.auth_epoch<0?'enable':'disable')">{{u.auth_epoch<0?'启用':'停用'}}</button> <button class="btn btn-sm" :disabled="userBusy" @click="resetTarget=u; resetPassword=''">重置密码</button></template><span v-else class="muted">受保护</span></td></tr>
-      <tr v-if="!filteredUsers.length"><td colspan="6" class="muted">{{loaded?'没有符合条件的用户':'尚未加载数据'}}</td></tr></tbody></table></div>
+      <tr v-for="u in loaded ? filteredUsers : []" :key="u.id"><td>{{u.id}}</td><td>{{u.username}}</td><td><span :class="['badge',u.role === 'admin' ? 'badge-online' : 'badge-offline']">{{u.role === 'admin' ? '全局管理员' : '普通用户'}}</span></td><td><span :class="['badge',u.auth_epoch<0?'badge-offline':'badge-online']">{{u.auth_epoch<0?'停用':'启用'}}</span></td><td>{{formatDate(u.created_at)}}</td><td><template v-if="u.role==='user'"><button class="btn btn-sm" :disabled="userBusy" @click="changeAccount(u,u.auth_epoch<0?'enable':'disable')">{{u.auth_epoch<0?'启用':'停用'}}</button> <button class="btn btn-sm" :disabled="userBusy" @click="resetTarget=u; resetPassword=''">重置密码</button></template><span v-else class="muted">受保护</span></td></tr>
+      <tr v-if="!loaded || !filteredUsers.length"><td colspan="6" class="muted">{{loaded?'没有符合条件的用户':'尚未加载数据'}}</td></tr></tbody></table></div>
       <p class="muted">管理员账号受保护，不允许在普通用户管理中修改角色。</p>
     </section>
     <section v-else-if="tab === 'audit'" class="card detail">
@@ -157,14 +193,18 @@ async function resetAccountPassword(){if(!resetTarget.value||userBusy.value||!wi
 
 const filteredDevices=computed(()=>allDevices.value.filter(d=>[d.device_id,d.name,d.remark,d.os].join(' ').toLowerCase().includes(query.value.trim().toLowerCase())));
 const filteredUsers=computed(()=>allUsers.value.filter(u=>[u.username,u.role].join(' ').toLowerCase().includes(userQuery.value.trim().toLowerCase())));
+const onlinePercentage = computed(() => {
+  const total = overview.total_devices, online = overview.online_hosts;
+  return loaded.value && Number.isFinite(total) && Number.isFinite(online) && total > 0 && online >= 0 && online <= total ? Math.round(online/total*100) : null;
+});
 const uptime=computed(()=>{const t=overview.uptime_secs;return t>=86400?Math.floor(t/86400)+'天':Math.floor(t/3600)+'小时 '+Math.floor(t%3600/60)+'分'});
-function formatDate(value:string|undefined){if(!value)return '—';const d=new Date(value);return isNaN(d.getTime())?'—':d.toLocaleString();}
+function formatDate(value:string|undefined){if(!value)return '—';const d=new Date(value);return isNaN(d.getTime())?'—':d.toLocaleString('zh-CN',{hour12:false});}
 async function loadAll(){
   if(loading.value)return;loading.value=true;loadError.value='';
   try{
     const [ov,cf,dv,uv]=await Promise.all([apiRequest('/api/admin/overview'),apiRequest('/api/admin/config'),apiRequest('/api/admin/devices'),apiRequest('/api/admin/users')]);
     Object.assign(overview,ov);cfg.brand_name=cf.brand_name;cfg.public_url=cf.public_url;cfg.allow_register=cf.allow_register;cfg.default_fps=cf.default_fps;cfg.default_quality=cf.default_quality;cfg.max_fps=cf.max_fps??120;cfg.max_quality=cf.max_quality??96;cfg.max_bitrate_mbps=cf.max_bitrate_mbps??50;
-    allDevices.value=dv.devices||[];allUsers.value=uv.users||[];loaded.value=true;refreshed.value=new Date().toLocaleString();
+    allDevices.value=dv.devices||[];allUsers.value=uv.users||[];loaded.value=true;refreshed.value=new Date().toLocaleString('zh-CN',{hour12:false});
   } catch(e:any){loadError.value=e.message||'加载管理数据失败';loaded.value=false;emit('toast',loadError.value)} finally{loading.value=false}
 }
 async function saveConfig(){if(saving.value)return;saving.value=true;try{await apiRequest('/api/admin/config',{method:'PUT',body:JSON.stringify(cfg)});emit('toast','配置已保存');await loadAll()}catch(e:any){emit('toast',e.message||'保存失败')}finally{saving.value=false}}
@@ -172,4 +212,71 @@ onMounted(loadAll);
 </script>
 <style scoped>
 .admin-wrap{height:100%;overflow-y:auto;padding:24px 26px 36px;display:flex;flex-direction:column;gap:18px}.admin-head,.section-head{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}.admin-head h2{font-size:24px;margin:6px 0}.admin-head p,.muted{font-size:13px;color:var(--text-3);line-height:1.7}.eyebrow{font-size:12px;font-weight:700;letter-spacing:.12em;color:var(--primary)}.tabs{display:flex;gap:8px;flex-wrap:wrap}.tabs .selected{background:var(--primary);color:#fff}.stat-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px}.stat-card{padding:18px;display:flex;flex-direction:column;gap:8px}.stat-card span,.stat-card small{font-size:13px;color:var(--text-3)}.stat-card strong{font-size:25px;color:var(--primary);line-height:1.2}.detail{padding:20px;margin-top:10px}.detail h3{margin:0 0 15px;font-size:16px}.cfg-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}.table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:13px;white-space:nowrap}th,td{text-align:left;padding:12px;border-bottom:1px solid var(--border)}th{color:var(--text-3);background:var(--bg-soft)}.search{max-width:220px}.notice{border-radius:8px;background:var(--bg-soft);padding:12px}.error{color:#d65b59}.notes{white-space:pre-wrap;max-height:190px;overflow:auto}dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}dt{color:var(--text-3);font-size:13px}dd{margin:5px 0 0;font-weight:600}li{margin:8px 0}@media(max-width:780px){.admin-wrap{padding:14px}.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.cfg-grid{grid-template-columns:1fr}.stat-card strong{font-size:22px}}
+
+.admin-wrap { padding:26px 28px 34px; gap:20px; }
+.admin-head { align-items:center; }
+.admin-head p.workspace-kicker { color:var(--primary); font-size:11px; }
+.admin-head .workspace-heading { margin:0; }
+.admin-head p.workspace-subtitle { margin-top:7px; }
+.admin-actions { display:flex; gap:10px; align-items:center; flex-wrap:wrap; justify-content:flex-end; }
+.refresh-label { font-size:11px; color:var(--text-3); }
+.tabs { flex-wrap:nowrap; overflow-x:auto; padding:4px; background:var(--bg-card); border:1px solid var(--border); border-radius:10px; gap:4px; flex-shrink:0; }
+.admin-tab { background:transparent; padding:9px 14px; border:1px solid transparent; border-radius:7px; color:var(--text-2); white-space:nowrap; font-size:13px; cursor:pointer; font-weight:500; }
+.admin-tab.selected { color:var(--primary); background:var(--primary-soft); border-color:#d7e5ff; font-weight:650; }
+.admin-tab:hover:not(.selected) { background:var(--bg-soft); }
+.overview-layout { display:flex; flex-direction:column; gap:18px; }
+.stat-grid { gap:14px; }
+.stat-card { min-height:138px; padding:18px; display:flex; flex-direction:column; gap:10px; }
+.stat-label { display:flex; align-items:center; gap:10px; }
+.stat-icon { width:32px; height:32px; border-radius:8px; display:flex; align-items:center; justify-content:center; flex-shrink:0; }
+.stat-icon.devices-icon { color:#147453; background:#e4f5ec; }
+.stat-icon.session-icon { color:#215ac4; background:#e9f1ff; }
+.stat-icon.users-icon { color:#674cb0; background:#f1eefb; }
+.stat-icon.uptime-icon { color:#a16414; background:#fff3dd; }
+.stat-card .stat-label span:not(.stat-icon) { color:var(--text-2); font-size:13px; font-weight:500; }
+.stat-card strong { color:var(--text-1); font-size:30px; font-weight:650; letter-spacing:-.035em; white-space:normal; overflow-wrap:anywhere; }
+.stat-card small { font-size:11px; }
+.overview-grid { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+.detail { margin-top:0; padding:23px; min-width:0; }
+.detail h2,.detail h3 { margin:0; font-size:17px; line-height:1.4; font-weight:650; }
+.detail .section-head { margin-bottom:14px; }
+.detail h3 + .muted,.detail h2+.muted { margin:5px 0 0; }
+.section-head { gap:12px; }
+.fleet-card .muted { margin:4px 0 14px; }
+.fleet-number { font-size:42px; font-weight:700; letter-spacing:-.045em; line-height:1.1; }
+.fleet-number small { font-size:22px; margin-left:3px; }
+.fleet-number span { color:var(--text-3); font-size:12px; font-weight:500; letter-spacing:0; margin-left:10px; }
+.fleet-meter { margin:18px 0 12px; height:12px; border-radius:7px; background:#e2e7ee; overflow:hidden; }
+.fleet-meter div { height:100%; background:#169567; border-radius:7px; }
+.fleet-legend { display:flex; flex-wrap:wrap; gap:12px; justify-content:space-between; color:var(--text-3); font-size:12px; }
+.fleet-legend span { display:flex; align-items:center; gap:7px; }
+.fleet-legend b { color:var(--text-1); }
+.fleet-foot { padding-top:16px; margin-top:18px; border-top:1px solid var(--border); font-size:12px; color:var(--text-3); line-height:1.6; }
+.fleet-empty { background:var(--bg-soft); padding:25px 12px; border:1px dashed var(--border-strong); text-align:center; color:var(--text-3); border-radius:8px; font-size:13px; }
+.system-card dl { margin:12px 0; }
+dl { gap:0; border:1px solid var(--border); border-radius:9px; overflow:hidden; margin:16px 0; }
+dl div { padding:12px 14px; min-width:0; background:var(--bg-soft); border-bottom:1px solid var(--border); }
+dl div:nth-child(odd) { border-right:1px solid var(--border); }
+dl div:nth-last-child(-n+2) { border-bottom:0; }
+dt { font-size:12px; }
+dd { font-size:14px; overflow-wrap:anywhere; }
+.system-foot.section-head { justify-content:flex-start; margin:14px 0 0; }
+.authority-note { display:flex; gap:10px; align-items:flex-start; color:var(--text-2); font-size:13px; line-height:1.6; background:#edf3ff!important; border-color:#d8e6ff!important; }
+.authority-note strong { white-space:nowrap; color:#2358b2; }
+.notice { border:1px solid var(--border); color:var(--text-2); line-height:1.6; }
+.notice.error { color:var(--danger); background:#fdf1f2; border-color:#f4d1d7; }
+.cfg-grid { gap:16px; margin:18px 0; }
+.create-account { background:var(--bg-soft); border:1px solid var(--border); border-radius:10px; padding:16px; align-items:end; grid-template-columns:1fr 1fr auto; }
+.create-account label { color:var(--text-2); font-size:12px; font-weight:600; }
+.create-account label input { display:block; margin-top:7px; }
+.create-account .btn { min-height:40px; }
+.table-wrap { overflow:auto; border:1px solid var(--border); border-radius:9px; }
+table { min-width:620px; }
+th { font-weight:600; background:var(--bg-soft); font-size:12px; }
+td { color:var(--text-2); }
+tbody tr:hover { background:#f8fafc; }
+tbody tr:last-child td { border-bottom:0; }
+.search { max-width:260px; }
+@media(max-width:1090px){.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.admin-wrap{padding:22px 18px}.create-account{grid-template-columns:1fr 1fr}.create-account button{justify-self:start}}
+@media(max-width:780px){.admin-wrap{padding:16px 13px;gap:14px}.stat-card{padding:13px;min-height:125px;gap:8px}.stat-card strong{font-size:25px}.overview-grid{grid-template-columns:1fr}.detail{padding:16px}.create-account{grid-template-columns:1fr}.cfg-grid{grid-template-columns:1fr}.admin-tab{padding:9px 12px}.refresh-label{font-size:10px}.admin-actions{justify-content:flex-start}.stat-label{gap:6px}.stat-icon{width:28px;height:28px}.stat-card .stat-label span:not(.stat-icon){font-size:12px}.stat-card small{font-size:11px}.authority-note{display:block}.authority-note strong{display:block;margin-bottom:4px}}
 </style>

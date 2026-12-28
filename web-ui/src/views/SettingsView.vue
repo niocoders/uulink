@@ -2,7 +2,7 @@
   <div class="settings-layout">
     <!-- 左侧二级导航 -->
     <aside class="sub-nav">
-      <div class="sub-title">设置</div>
+      <div class="sub-title"><span class="workspace-kicker">UULink</span><span>偏好设置</span></div>
       <button
         class="sub-item"
         :class="{ active: section === 'server' }"
@@ -198,7 +198,7 @@
           v-else
           class="empty-note"
         >
-          当前正在使用浏览器网页端控制模式。下载安装 Windows 轻量客户端（仅 1.9MB）后即可将本电脑作为被控主机托管。
+          当前正在使用浏览器网页端控制模式。在支持的桌面系统上安装 UULink 客户端并明确授权后，才可将本机作为受控设备。
         </div>
       </section>
 
@@ -716,4 +716,24 @@ onMounted(refreshHost);
   font-size: 13px;
   line-height: 1.6;
 }
+
+.sub-nav{width:170px;min-width:170px;background:var(--bg-card);padding:24px 10px}
+.sub-title{display:flex;flex-direction:column;gap:4px;font-size:18px;padding:0 10px 17px}
+.sub-item{height:42px;white-space:nowrap;gap:8px}
+.sub-item.active{border:1px solid #d7e5ff}
+.settings-content{padding:25px 27px 36px;min-width:0}
+.s-card{max-width:900px;padding:24px}
+.s-head h2{font-size:20px}
+.s-head p{font-size:13px;line-height:1.6}
+.url-row{flex-wrap:wrap}
+.url-row>.input{flex:1 1 100%; min-width:0}
+.url-row .btn{flex:0 0 auto}
+.quick-tags{flex-wrap:wrap}
+.info-strip{overflow-wrap:anywhere;user-select:text;border:1px solid var(--border);line-height:1.7}
+.kv-row{flex-wrap:wrap;align-items:flex-start}
+.kv-row>div{flex:1 1 160px;min-width:0}
+.kv-desc{line-height:1.7}
+.ab-row{gap:12px;flex-wrap:wrap}
+@media(max-width:940px){.settings-content{padding:18px}.sub-nav{width:148px;min-width:148px}.s-card{padding:18px}}
+@media(max-width:700px){.settings-layout{flex-direction:column;overflow:hidden}.sub-nav{width:100%;min-width:0;flex-direction:row;overflow-x:auto;align-items:center;border-right:0;border-bottom:1px solid var(--border);padding:8px 10px;flex-shrink:0}.sub-title{display:none}.sub-item{flex-shrink:0;height:38px;padding:0 10px}.sub-item .sub-dot{display:none}.settings-content{padding:14px;min-height:0}.s-card{padding:17px}.s-head{gap:10px;flex-wrap:wrap}.s-head h2{font-size:18px}.preset-list{grid-template-columns:1fr}.url-row .btn{flex:1}.kv-row{gap:9px}}
 </style>
