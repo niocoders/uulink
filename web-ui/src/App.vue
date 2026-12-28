@@ -114,6 +114,13 @@
       </div>
     </header>
 
+    <div v-if="isDesktop && localHost?.running" class="host-visible" :class="{active:localHost.active_viewers>0}" role="status">
+      <span><strong>{{localHost.stopping?'正在暂停被控':localHost.active_viewers>0?'本机正在被远程控制':localHost.connected?'本机已允许所属账号控制':'被控已开启，正在连接服务器'}}</strong>
+        <span v-if="localHost.active_viewers>0"> · {{localHost.active_viewers}} 个会话</span>
+      </span>
+      <button class="btn btn-sm" :disabled="localHost.stopping" @click="pauseLocalHost">暂停被控 / 结束连接</button>
+    </div>
+
     <!-- 仅在浏览器打开尚未初始化的新服务端时弹出安装向导 -->
     <div
       v-if="needSetupWizard"
@@ -401,7 +408,7 @@
       :device-id="activeSession.deviceId"
       :password="activeSession.password"
       :open-files="activeSession.openFiles"
-      @close="activeSession = null"
+      @close="closeRemoteSession"
       @switch-mstsc="switchSessionToMstsc"
       @toast="showToast"
     />
@@ -417,7 +424,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref } from 'vue';
 import {
   apiRequest,
   formatDeviceCode,
@@ -427,7 +434,7 @@ import {
   type SetupStatus,
   type UserInfo,
 } from './api';
-import { desktopBridge } from './tauri-bridge';
+import { desktopBridge, type LocalHostStatus } from './tauri-bridge';
 import AdminSettingsView from './views/AdminSettingsView.vue';
 import AuthView from './views/AuthView.vue';
 import DashboardView from './views/DashboardView.vue';
@@ -437,6 +444,7 @@ import SettingsView from './views/SettingsView.vue';
 import SetupWizard from './views/SetupWizard.vue';
 
 const isDesktop = desktopBridge.isDesktop();
+const androidShell=navigator.userAgent.includes('UULinkAndroidController/');
 const brandName = ref('UULink 远程');
 const serverVersion = ref('0.4.0');
 const allowRegister = ref(true);
@@ -450,6 +458,7 @@ const settingsSection = ref<'server' | 'security' | 'display' | 'about'>('server
 const settingsSectionKey = ref(0);
 
 const activeSession = ref<{ deviceId: string; password: string; openFiles: boolean } | null>(null);
+let controllerOpening=false;
 const toastMsg = ref('');
 let toastTimer: number | undefined;
 
@@ -504,21 +513,10 @@ function handleUserBoxClick() {
   }
 }
 
-async function ensureDesktopHostStarted() {
-  if (!isDesktop) return;
-  try {
-    const info = await desktopBridge.getHostInfo();
-    if (info) {
-      await desktopBridge.startHostAgent({
-        serverUrl: getServerBaseUrl(),
-        token: getToken(),
-        accessPassword: info.access_password,
-      });
-    }
-  } catch {
-    // ignore
-  }
-}
+const localHost=ref<LocalHostStatus|null>(null);
+let localHostTimer:number|undefined;
+async function readLocalHost(){if(isDesktop)localHost.value=await desktopBridge.getLocalHostStatus().catch(()=>null);}
+async function pauseLocalHost(){try{await desktopBridge.stopHostAgent();showToast('已暂停本机被控服务');}catch(e){showToast(String(e));}finally{await readLocalHost();}}
 
 async function bootstrap() {
   try {
@@ -535,20 +533,20 @@ async function bootstrap() {
     }
     needSetupWizard.value = false;
 
+    if (!getToken()){currentUser.value=null;if(activeTab.value==='admin')activeTab.value='remote';}
     if (getToken()) {
       try {
         currentUser.value = await apiRequest<UserInfo>('/api/auth/me');
       } catch {
         setToken('');
         currentUser.value = null;
+        if (isDesktop) await desktopBridge.stopHostAgent().catch(() => {});
       }
     }
-    await ensureDesktopHostStarted();
+    if (currentUser.value?.role === 'admin') activeTab.value = 'admin';
   } catch {
     serverConnected.value = false;
     needSetupWizard.value = false;
-    // 即使启动瞬间网络未就绪，也默认开启后台被控协程持续自动重连
-    await ensureDesktopHostStarted();
   }
 }
 
@@ -556,30 +554,44 @@ async function onSetupCompleted(payload: { user: UserInfo; brandName: string }) 
   needSetupWizard.value = false;
   serverConnected.value = true;
   currentUser.value = payload.user;
+  if (payload.user.role === 'admin') activeTab.value = 'admin';
   brandName.value = payload.brandName;
   showToast('服务端初始化成功！');
-  await ensureDesktopHostStarted();
 }
 
 async function onAuthenticated(user: UserInfo) {
   currentUser.value = user;
+  if (user.role === 'admin') activeTab.value = 'admin';
   showAuthModal.value = false;
   showToast(`已登录账号：${user.username}`);
-  await ensureDesktopHostStarted();
 }
 
-function logout() {
+async function logout() {
+  await closeRemoteSession();
+  if (isDesktop) await desktopBridge.stopHostAgent().catch(() => {});
   setToken('');
   currentUser.value = null;
   if (activeTab.value === 'admin') activeTab.value = 'remote';
   showToast('已退出登录');
 }
 
-function openRemoteSession(payload: { deviceId: string; password: string; openFiles: boolean }) {
-  activeSession.value = payload;
+async function openRemoteSession(payload: { deviceId: string; password: string; openFiles: boolean }) {
+  if(controllerOpening || activeSession.value)return;
+  if(androidShell&&payload.openFiles){showToast('Android 文件选择和下载尚未支持');return;}
+  controllerOpening=true;
+  try{await desktopBridge.setControllerBusy(true);activeSession.value=payload;}
+  catch(e){showToast(String(e))}
+  finally{controllerOpening=false;}
+}
+async function closeRemoteSession(){
+  activeSession.value=null;
+  await nextTick(); // unmount and close the controller transport before clearing its native busy flag
+  if(!activeSession.value&&!controllerOpening)await desktopBridge.setControllerBusy(false).catch(e=>showToast(String(e)));
 }
 
 async function openMstscTunnel(payload: { deviceId: string; password: string }) {
+  if(androidShell){showToast('Android 控制端暂不支持 MSTSC');return;}
+  try{await desktopBridge.markRdpUsed();}catch(e){showToast(String(e));return;}
   mstscModal.visible = true;
   mstscModal.loading = true;
   mstscModal.error = '';
@@ -604,9 +616,10 @@ async function openMstscTunnel(payload: { deviceId: string; password: string }) 
   }
 }
 
-function switchSessionToMstsc(payload: { deviceId: string; password: string }) {
-  activeSession.value = null;
-  openMstscTunnel(payload);
+async function switchSessionToMstsc(payload: { deviceId: string; password: string }) {
+  // Mark external RDP use before clearing the built-in connection flag.
+  try{await desktopBridge.markRdpUsed();}catch(e){showToast(String(e));return;}
+  await closeRemoteSession();void openMstscTunnel(payload);
 }
 
 async function launchLocalMstsc() {
@@ -623,10 +636,12 @@ function copyCmd() {
   showToast('已复制 mstsc 连接命令');
 }
 
-onMounted(bootstrap);
+onMounted(()=>{void bootstrap();if(isDesktop){void desktopBridge.setControllerBusy(false).catch(e=>showToast(String(e)));void readLocalHost();localHostTimer=window.setInterval(readLocalHost,750);}});
+onUnmounted(()=>{if(localHostTimer)clearInterval(localHostTimer);});
 </script>
 
 <style scoped>
+.host-visible{display:flex;align-items:center;justify-content:space-between;padding:8px 18px;background:#fff4dc;color:#815a08;font-size:13px;gap:12px;flex-shrink:0}.host-visible.active{background:#ffe5dd;color:#923118}.host-visible .btn{white-space:nowrap}
 .uu-shell {
   width: 100vw;
   height: 100vh;
@@ -853,4 +868,5 @@ onMounted(bootstrap);
   font-size: 13px;
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
 }
+@media(max-width:700px){.uu-shell{height:100dvh}.uu-titlebar{height:46px;padding-left:12px}.tb-right{min-width:0}.server-pill{max-width:135px;overflow:hidden}.server-pill .mono{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.uu-main{flex-direction:column}.uu-content{min-height:0;height:auto;overflow:auto}.uu-rail{order:2;min-width:0;width:100%;flex-direction:row;padding:6px 8px max(6px,env(safe-area-inset-bottom));border-right:0;border-top:1px solid var(--border);flex-shrink:0}.user-box{margin:0 7px 0 0;flex-shrink:0}.avatar{width:30px;height:30px}.u-name{max-width:42px;font-size:10px}.rail-nav{flex-direction:row;gap:3px;min-width:0}.rail-item{font-size:11px;padding:8px 3px;min-width:0}.rail-foot{padding:0 0 0 5px}.logout-mini{min-height:36px}.uu-toast{bottom:85px;width:max-content;max-width:92vw}}
 </style>

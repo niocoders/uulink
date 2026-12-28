@@ -4,6 +4,8 @@ pub mod devices;
 pub mod rdp;
 pub mod relay;
 pub mod setup;
+pub mod update;
+pub mod database;
 
 use crate::state::AppState;
 use axum::{
@@ -27,6 +29,7 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/devices", get(devices::list))
         .route("/api/devices/register", post(devices::register))
         .route("/api/devices/verify", post(devices::verify))
+        .route("/api/devices/:device_id/control-ticket",post(relay::issue_control_ticket))
         .route("/api/devices/:device_id", patch(devices::update))
         .route("/api/devices/:device_id", delete(devices::remove))
         // Windows MSTSC (RDP 3389) 穿透隧道与 .rdp 文件下载
@@ -37,8 +40,16 @@ pub fn api_router() -> Router<AppState> {
         .route("/api/admin/overview", get(admin::overview))
         .route("/api/admin/config", get(admin::get_config))
         .route("/api/admin/config", put(admin::update_config))
-        .route("/api/admin/users", get(admin::list_users))
+        .route("/api/admin/users", get(admin::list_users).post(admin::create_user))
+        .route("/api/admin/users/:id/policy", post(admin::account_policy))
+        .route("/api/admin/update/status", get(update::status))
+        .route("/api/admin/update/check", post(update::check))
+        .route("/api/admin/update/start", post(update::start))
+        .route("/api/admin/database/status", get(database::status))
+        .route("/api/admin/database/plan", post(database::plan))
+        .route("/api/admin/database/start", post(database::start))
         .route("/api/admin/devices", get(admin::list_all_devices))
+        .route("/api/admin/audit",get(admin::audit))
         // 高速信令与二进制帧中继 WebSocket
         .route("/ws/host/:device_id", get(relay::ws_host))
         .route("/ws/control/:device_id", get(relay::ws_control))

@@ -1,11 +1,16 @@
+mod tickets;
+#[path = "../../shared/stream_policy.rs"]
+mod stream_policy;
+#[path = "../../shared/realtime_queue.rs"]
+mod realtime_queue;
 mod auth;
 mod config;
 mod db;
+mod db_migration;
 mod routes;
 mod state;
 
 use crate::config::{config_path, load_or_default};
-use crate::db::Database;
 use crate::state::AppState;
 use axum::{
     http::{header, StatusCode, Uri},
@@ -63,17 +68,26 @@ async fn main() {
 
     let cfg_path = config_path();
     let cfg = load_or_default(&cfg_path);
+    let args:Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|s|s=="db-plan"||s=="db-migrate"){
+        match db_migration::execute(&cfg_path,cfg,&args).await {
+            Ok(report)=>println!("{}",serde_json::to_string(&report).expect("report is serializable")),
+            Err(e)=>{eprintln!("数据库迁移未完成：{e}");std::process::exit(1);}
+        }
+        return
+    }
+    let _database_guard=match db_migration::lock_service(&cfg_path,false){Ok(l)=>l,Err(e)=>{eprintln!("{e}");std::process::exit(1)}};
     let bind_addr = cfg.bind_addr.clone();
 
     let db = if cfg.initialized {
-        match Database::open(&cfg.sqlite_path) {
+        match db_migration::open_configured(&cfg).await {
             Ok(d) => {
-                tracing::info!("已加载数据库: {}", cfg.sqlite_path);
+                tracing::info!("已连接数据库引擎: {}", d.kind().as_str());
                 Some(d)
             }
             Err(e) => {
                 tracing::error!("数据库打开失败: {e}");
-                None
+                std::process::exit(1)
             }
         }
     } else {

@@ -2,6 +2,9 @@ import { isTauriEnv } from './tauri-bridge';
 
 const LS_SERVER = 'uulink_server_url';
 const LS_TOKEN = 'uulink_auth_token';
+const TOKEN_ORIGIN = 'uulink_auth_origin';
+// Never import a legacy durable bearer into a new process. Re-authenticate after upgrade.
+localStorage.removeItem(LS_TOKEN);
 const LS_RECENT = 'uulink_recent_devices';
 export const LS_DEFAULT_PRESET = 'uulink_default_preset';
 
@@ -21,32 +24,41 @@ export function hasCustomServer(): boolean {
 }
 
 export function normalizeServerUrl(url: string): string {
-  let clean = url.trim().replace(/\/+$/, '');
-  if (clean && !/^https?:\/\//i.test(clean)) {
-    clean = `http://${clean}`;
+  let clean=url.trim();
+  if(!clean)return '';
+  if(!/^https?:\/\//i.test(clean)){
+    clean=(/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/i.test(clean)?'http://':'https://')+clean;
   }
-  return clean;
+  try{
+    const parsed=new URL(clean);
+    if(!['http:','https:'].includes(parsed.protocol)||parsed.username||parsed.password||parsed.pathname!=='/'||parsed.search||parsed.hash)return '';
+    if(parsed.protocol==='http:'&&!['localhost','127.0.0.1','[::1]'].includes(parsed.hostname))return '';
+    return parsed.origin;
+  }catch{return ''}
 }
 
 export function getServerBaseUrl(): string {
-  const saved = localStorage.getItem(LS_SERVER);
-  if (saved && saved.trim()) return saved.trim().replace(/\/+$/, '');
-  return getDefaultServerUrl();
+  const saved=localStorage.getItem(LS_SERVER);
+  return saved?.trim().replace(/\/+$/,'')||getDefaultServerUrl();
 }
 
 export function setServerBaseUrl(url: string) {
-  const clean = normalizeServerUrl(url);
-  if (clean) localStorage.setItem(LS_SERVER, clean);
-  else localStorage.removeItem(LS_SERVER);
+  const previous=getServerBaseUrl();
+  const clean=normalizeServerUrl(url);
+  if(url.trim()&&!clean)throw new Error('远程服务地址必须为 HTTPS，仅本机回环允许 HTTP');
+  const next=clean||getDefaultServerUrl();
+  if(next!==previous){setToken('');localStorage.removeItem(LS_RECENT);}
+  if(clean)localStorage.setItem(LS_SERVER,clean);else localStorage.removeItem(LS_SERVER);
 }
 
 export function getToken(): string {
-  return localStorage.getItem(LS_TOKEN) || '';
+  return sessionStorage.getItem(TOKEN_ORIGIN)===getServerBaseUrl()?sessionStorage.getItem(LS_TOKEN)||'':'';
 }
 
 export function setToken(token: string) {
-  if (token) localStorage.setItem(LS_TOKEN, token);
-  else localStorage.removeItem(LS_TOKEN);
+  localStorage.removeItem(LS_TOKEN);
+  if(token){sessionStorage.setItem(TOKEN_ORIGIN,getServerBaseUrl());sessionStorage.setItem(LS_TOKEN,token);}
+  else{sessionStorage.removeItem(LS_TOKEN);sessionStorage.removeItem(TOKEN_ORIGIN);}
 }
 
 export function getWsBaseUrl(): string {
@@ -57,6 +69,7 @@ export function getWsBaseUrl(): string {
 
 export async function apiRequest<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const base = getServerBaseUrl();
+  if(!normalizeServerUrl(base))throw new Error('服务器地址不安全或格式错误。请使用 HTTPS，或本机回环 HTTP。');
   const token = getToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',

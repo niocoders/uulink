@@ -1,7 +1,8 @@
 [package]
 name = "uulink-client"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
+rust-version = "1.99"
 description = "Ultra-lightweight Rust + Tauri v2 remote desktop client (Web streaming + Windows MSTSC bridge)"
 license = "MIT"
 
@@ -30,6 +31,7 @@ dirs = "5"
 urlencoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 sha2 = "0.10"
+ring = "0.17"
 hex = "0.4"
 webrtc = "0.11"
 bytes = "1"

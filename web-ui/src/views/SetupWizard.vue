@@ -98,8 +98,8 @@
                 class="select"
               >
                 <option value="sqlite">内置 SQLite（零依赖，强烈推荐）</option>
-                <option value="mysql">外部 MySQL 8</option>
-                <option value="postgres">外部 PostgreSQL</option>
+                <option value="mysql" disabled>外部 MySQL（初始化后在维护后台迁移）</option>
+                <option value="postgres" disabled>外部 PostgreSQL（初始化后在维护后台迁移）</option>
               </select>
             </div>
             <div

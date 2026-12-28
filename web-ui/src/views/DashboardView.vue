@@ -29,18 +29,16 @@
           <span
             v-if="isDesktop && hostInfo"
             class="badge"
-            :class="serverConnected && hostInfo.agent_running ? 'badge-online' : 'badge-offline'"
+            :class="hostInfo.agent_connected ? 'badge-online' : 'badge-offline'"
           >
             <span
               class="dot"
-              :class="serverConnected && hostInfo.agent_running ? 'dot-green' : 'dot-gray'"
+              :class="hostInfo.agent_connected ? 'dot-green' : 'dot-gray'"
             ></span>
             {{
-              !serverConnected
-                ? '待连接服务器'
-                : hostInfo.agent_running
-                  ? '允许被控中'
-                  : '被控已暂停'
+              hostInfo.active_viewers>0 ? '正在被控'
+                : hostInfo.agent_connected ? '允许被控中'
+                : hostInfo.agent_running ? '被控连接中' : '被控已暂停'
             }}
           </span>
           <span
@@ -83,58 +81,16 @@
           </div>
 
           <div class="cred-block">
-            <div class="cred-label">验证码</div>
-            <div class="cred-row">
-              <span class="pwd-code mono">
-                {{ hidePwd ? '••••••' : hostInfo.access_password || '(免密仅限本人账号)' }}
-              </span>
-              <button
-                class="icon-btn"
-                :title="hidePwd ? '显示验证码' : '隐藏验证码'"
-                @click="hidePwd = !hidePwd"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  width="16"
-                  height="16"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                >
-                  <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z" />
-                  <circle
-                    cx="12"
-                    cy="12"
-                    r="3"
-                  />
-                </svg>
-              </button>
-              <button
-                class="icon-btn"
-                title="刷新随机验证码"
-                @click="regeneratePwd"
-              >
-                <svg
-                  viewBox="0 0 24 24"
-                  width="16"
-                  height="16"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                >
-                  <path d="M23 4v6h-6M1 20v-6h6" />
-                  <path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15" />
-                </svg>
-              </button>
-            </div>
+            <div class="cred-label">访问策略</div>
+            <div class="cred-row">仅设备所属账号可控制</div>
           </div>
-
           <div class="local-foot">
+            <button class="btn btn-sm" :class="hostInfo.agent_running?'btn-danger':'btn-primary'" @click="toggleLocalHost">{{hostInfo.agent_running?'暂停本机被控':'开启本机被控'}}</button>
             <button
               class="btn btn-sm"
               @click="copyInvite"
             >
-              复制邀请口令
+              复制设备信息
             </button>
             <span
               v-if="hostInfo.rdp_enabled"
@@ -177,7 +133,7 @@
           </div>
           <div class="wh-title">网页免安装控制台</div>
           <p class="wh-desc">
-            当前可在右侧直接输入设备代码发起<strong>网页在线远控</strong>或下载 <strong>.rdp 唤起系统 MSTSC</strong>。如需让本机被他人控制，请安装 1.9MB Windows 客户端。
+            登录设备所属账号后，可在右侧发起<strong>网页远控</strong>。RDP 须由管理员在可信内网配置；跨账号控制须单独授权。
           </p>
           <div class="wh-meta">
             <span>本机主机名：Web Browser</span>
@@ -192,7 +148,7 @@
             <span class="accent-bar blue"></span>
             <span>远程控制设备</span>
           </div>
-          <span class="hint-tag">支持网页直控 & Windows MSTSC</span>
+          <span class="hint-tag">{{androidShell?'Android 控制端 · 仅支持网页直控':'支持网页直控 & Windows MSTSC'}}</span>
         </div>
 
         <div class="connect-form">
@@ -207,17 +163,7 @@
             />
           </div>
 
-          <div>
-            <label class="field-label">验证码（登录同一账号可免填）</label>
-            <input
-              v-model="remotePwd"
-              type="password"
-              class="input"
-              placeholder="选填：对方设备的访问验证码"
-              @keyup.enter="startWebRemote"
-            />
-          </div>
-
+          <div class="field-label">请登录设备所属账号，跨账号远控授权功能开发中。</div>
           <div class="action-buttons">
             <button
               class="btn btn-primary btn-lg"
@@ -238,6 +184,7 @@
               <span>远程连接</span>
             </button>
             <button
+              v-if="!androidShell"
               class="btn btn-mstsc btn-lg"
               style="flex: 1"
               :disabled="!cleanRemoteCode"
@@ -306,8 +253,8 @@
             <div class="rt-code mono">{{ formatDeviceCode(item.id) }}</div>
             <div class="rt-links">
               <span @click.stop="quickConnectRecent(item.id)">在线连接</span>
-              <i>·</i>
-              <span @click.stop="emit('open-mstsc', { deviceId: item.id, password: remotePwd })">
+              <i v-if="!androidShell">·</i>
+              <span v-if="!androidShell" @click.stop="emit('open-mstsc', { deviceId: item.id, password: remotePwd })">
                 MSTSC
               </span>
             </div>
@@ -332,6 +279,7 @@ import {
   formatDeviceCode,
   getRecent,
   getServerBaseUrl,
+  getToken,
   LS_DEFAULT_PRESET,
   removeRecent,
   type RecentItem,
@@ -350,18 +298,20 @@ const emit = defineEmits<{
 }>();
 
 const isDesktop = desktopBridge.isDesktop();
+const androidShell=navigator.userAgent.includes('UULinkAndroidController/');
 const hostInfo = ref<HostInfo | null>(null);
 const hidePwd = ref(true);
 const remoteCode = ref('');
 const remotePwd = ref('');
 const recentList = ref<RecentItem[]>(getRecent());
-const activePreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
+const activePreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'server_default');
 const serverUrl = computed(() => getServerBaseUrl());
 
 const presets = [
-  { key: 'office444', label: '办公真彩 4:4:4' },
-  { key: 'uhd4k', label: '4K 60帧超清' },
-  { key: 'esports144', label: '144Hz 极速高刷' },
+  { key: 'server_default', label: '服务端默认' },
+  { key: 'office444', label: '办公高画质' },
+  { key: 'uhd4k', label: '原始分辨率' },
+  { key: 'esports144', label: '高帧率目标' },
   { key: 'eco', label: '弱网流畅' },
 ];
 
@@ -374,8 +324,8 @@ function copyText(text: string, tip: string) {
 
 function copyInvite() {
   if (!hostInfo.value) return;
-  const msg = `UULink 远程协助\n设备代码：${formatDeviceCode(hostInfo.value.device_id)}\n验证码：${hostInfo.value.access_password}`;
-  copyText(msg, '已复制设备代码与验证码邀请口令');
+  const msg = `UULink 远程协助\n设备代码：${formatDeviceCode(hostInfo.value.device_id)}\n访问策略：设备所属账号`;
+  copyText(msg, '已复制设备信息');
 }
 
 async function regeneratePwd() {
@@ -391,7 +341,20 @@ async function regeneratePwd() {
   emit('toast', '已生成新验证码');
 }
 
+async function toggleLocalHost(){
+  if(!hostInfo.value)return;
+  try{
+    if(hostInfo.value.agent_running){await desktopBridge.stopHostAgent();emit('toast','已暂停本机被控');}
+    else{
+      if(!getToken()){emit('toast','请先登录设备所属账号');return;}
+      if(!window.confirm('允许当前账号在本次应用运行期间控制本机？远控开始时会显示本机提示，可随时暂停或完全退出。'))return;
+      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true});emit('toast','已授权本机被控，正在连接');
+    }
+  }catch(e){emit('toast',String(e));}finally{await refreshLocalHost();}
+}
+
 async function enableLocalRdp() {
+  if(!window.confirm('开启 Windows 自带 RDP 服务？请仅在可信内网使用，并检查防火墙。'))return;
   try {
     const msg = await desktopBridge.enableWindowsRdp();
     emit('toast', msg);

@@ -17,7 +17,11 @@ export interface HostInfo {
   rdp_enabled: boolean;
   agent_running: boolean;
   privacy_active: boolean;
+  agent_connected: boolean;
+  active_viewers: number;
 }
+
+export interface LocalHostStatus {running:boolean;connected:boolean;stopping:boolean;active_viewers:number}
 
 export interface UpdateStatus {
   current_version: string;
@@ -25,6 +29,10 @@ export interface UpdateStatus {
   state: string;
   message: string;
   auto_update: boolean;
+  verified: boolean;
+  can_download: boolean;
+  can_install: boolean;
+  downloaded_path: string | null;
 }
 
 export function isTauriEnv(): boolean {
@@ -51,9 +59,15 @@ export const desktopBridge = {
     serverUrl: string;
     token: string;
     accessPassword: string;
+    confirmed: boolean;
   }): Promise<void> {
     if (!isTauriEnv()) return;
     await tauriInvoke('start_host_agent', params);
+  },
+
+  async getLocalHostStatus(): Promise<LocalHostStatus | null> {
+    if(!isTauriEnv())return null;
+    return tauriInvoke<LocalHostStatus>('get_local_host_status');
   },
 
   async stopHostAgent(): Promise<void> {
@@ -91,6 +105,18 @@ export const desktopBridge = {
     return tauriInvoke<UpdateStatus>('get_update_status');
   },
 
+  async downloadVerifiedUpdate(version: string): Promise<UpdateStatus> {
+    return tauriInvoke<UpdateStatus>('download_verified_update', { version });
+  },
+  async installVerifiedUpdate(): Promise<UpdateStatus> {
+    return tauriInvoke<UpdateStatus>('install_verified_update');
+  },
+  async setControllerBusy(busy:boolean):Promise<void>{
+    if(isTauriEnv())await tauriInvoke('set_controller_busy',{busy});
+  },
+  async markRdpUsed():Promise<void>{
+    if(isTauriEnv())await tauriInvoke('mark_rdp_used');
+  },
   async checkUpdateNow(): Promise<UpdateStatus | null> {
     if (!isTauriEnv()) return null;
     return tauriInvoke<UpdateStatus>('check_update_now');

@@ -1,11 +1,11 @@
-use crate::auth::decode_token;
+use crate::auth::{can_control_device, AuthUser, claims_current};
 use crate::state::AppState;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, Query, State,
     },
-    http::{header, HeaderMap, StatusCode},
+    http::{header, StatusCode},
     response::IntoResponse,
     Json,
 };
@@ -34,10 +34,12 @@ fn default_rdp_port() -> u16 {
 /// 为指定在线 Windows 设备开辟临时 MSTSC (RDP) 透明转发端口（支持账号 Token 免密或设备验证码鉴权）
 pub async fn create_rdp_tunnel(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    AuthUser(claims): AuthUser,
     Path(device_id): Path<String>,
     Json(req): Json<CreateTunnelReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _gate=state.update_gate.lock().await;
+    if super::update::pending(){return Err((StatusCode::CONFLICT,Json(json!({"error":"服务端正准备升级"}))))}
     let Some(host_ref) = state.hosts.get(&device_id) else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -47,64 +49,35 @@ pub async fn create_rdp_tunnel(
     let host_tx = host_ref.tx.clone();
     drop(host_ref);
 
-    // 鉴权：本人账号 / 管理员 Token，或者设备访问密码匹配
-    let dev_rec = state
-        .require_db()
-        .await
-        .ok()
-        .and_then(|db| db.get_device(&device_id).ok().flatten());
-
-    let mut allowed = false;
-    if let Some(auth_hdr) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(tok) = auth_hdr
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_hdr.strip_prefix("bearer "))
-        {
-            let secret = state.config.read().await.jwt_secret.clone();
-            if let Ok(claims) = decode_token(tok.trim(), &secret) {
-                if claims.role == "admin"
-                    || dev_rec.as_ref().and_then(|d| d.owner_id) == Some(claims.sub)
-                {
-                    allowed = true;
-                }
-            }
-        }
-    }
-    if !allowed {
-        match &dev_rec {
-            Some(d) if d.access_password.is_empty() || d.access_password == req.password => {
-                allowed = true;
-            }
-            None => allowed = true,
-            _ => {}
-        }
-    }
+    let dev_rec = match state.require_db().await {Ok(db)=>db.get_device(&device_id).await.ok().flatten(),Err(_)=>None};
+    let allowed = claims_current(&state,&claims).await && can_control_device(&claims,dev_rec.as_ref());
     if !allowed {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "设备验证码错误，或请先登录设备所属账号" })),
+            Json(json!({ "error": "请登录设备所属账号；跨账号控制需要单独授权" })),
         ));
     }
 
-    // 优先在 13389-13489 端口段内绑定（便于云服务器安全组集中放行），否则回退随机端口
+    // Legacy RDP is opt-in only on an explicitly configured private network.
+    let bind_ip = std::env::var("UULINK_RDP_BIND_ADDR").ok()
+        .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok())
+        .filter(|ip| ip.is_private() || ip.is_loopback())
+        .ok_or_else(|| (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"RDP 隧道默认关闭；请由管理员在可信内网配置"}))))?;
+    if req.target_port != 0 && req.target_port != 3389 {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"仅支持标准 RDP 端口"}))));
+    }
+    // Bind only to the explicitly selected private address.
+
     let mut listener_opt = None;
     for port in 13389u16..=13489u16 {
-        if let Ok(l) = TcpListener::bind(("0.0.0.0", port)).await {
+        if let Ok(l) = TcpListener::bind((bind_ip, port)).await {
             listener_opt = Some(l);
             break;
         }
     }
     let listener = match listener_opt {
         Some(l) => l,
-        None => TcpListener::bind("0.0.0.0:0").await.map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "error": format!("分配隧道端口失败: {e}") })),
-            )
-        })?,
+        None => return Err((StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":"暂无可用的 RDP 隧道端口"})))),
     };
     let assigned_port = listener.local_addr().map(|a| a.port()).unwrap_or(13389);
 
@@ -125,6 +98,8 @@ pub async fn create_rdp_tunnel(
             let Ok(Ok((mut tcp_stream, _peer))) = accept_res else {
                 break;
             };
+            let _gate = state_clone.update_gate.lock().await;
+            if !claims_current(&state_clone,&claims).await || super::update::pending(){break;}
             let conn_id = Uuid::new_v4().to_string();
             let (to_tcp_tx, mut to_tcp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
             let (from_tcp_tx, from_tcp_rx) = mpsc::unbounded_channel::<Vec<u8>>();

@@ -1,6 +1,6 @@
 use bytes::Bytes;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap,HashSet};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc, Mutex,
@@ -31,6 +31,7 @@ pub struct P2pPeer {
 pub struct P2pManager {
     peers: Arc<Mutex<HashMap<String, Arc<P2pPeer>>>>,
     frame_seq: Arc<AtomicU32>,
+    authorized:Arc<Mutex<HashSet<String>>>,
 }
 
 impl P2pManager {
@@ -38,7 +39,18 @@ impl P2pManager {
         Self {
             peers: Arc::new(Mutex::new(HashMap::new())),
             frame_seq: Arc::new(AtomicU32::new(1)),
+            authorized:Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    pub fn authorize(&self,viewer:&str){if let Ok(mut active)=self.authorized.lock(){active.insert(viewer.to_owned());}}
+    pub async fn revoke(&self,viewer:&str){
+        let removed={
+            let Ok(mut active)=self.authorized.lock()else{return};active.remove(viewer);
+            let peer=self.peers.lock().ok().and_then(|mut map|map.remove(viewer));
+            if let Some(ref p)=peer{p.frames_open.store(false,Ordering::Relaxed);}peer
+        };
+        if let Some(peer)=removed{let _=peer.pc.close().await;}
     }
 
     /// 获取当前已建立 P2P 直连（frames DataChannel 已打开）的控制端数量
@@ -53,13 +65,14 @@ impl P2pManager {
 
     /// 通过 P2P UDP DataChannel 向所有已打洞直连的控制端推送视频帧（8 字节分片头，0 服务器带宽！）
     pub async fn broadcast_frame(&self, jpeg: &[u8]) -> usize {
-        let channels: Vec<Arc<RTCDataChannel>> = {
+        if jpeg.is_empty()||jpeg.len()>16*1024*1024{return 0;}
+        let channels: Vec<(Arc<P2pPeer>,Arc<RTCDataChannel>)> = {
             let Ok(map) = self.peers.lock() else {
                 return 0;
             };
             map.values()
                 .filter(|p| p.frames_open.load(Ordering::Relaxed))
-                .filter_map(|p| p.frames_dc.lock().ok().and_then(|g| g.clone()))
+                .filter_map(|p| p.frames_dc.lock().ok().and_then(|g| g.clone()).map(|dc|(p.clone(),dc)))
                 .collect()
         };
 
@@ -68,10 +81,13 @@ impl P2pManager {
         }
 
         let frame_id = self.frame_seq.fetch_add(1, Ordering::Relaxed);
-        let total_chunks = ((jpeg.len() + P2P_CHUNK_SIZE - 1) / P2P_CHUNK_SIZE).max(1) as u16;
+        let chunks=(jpeg.len()+P2P_CHUNK_SIZE-1)/P2P_CHUNK_SIZE;
+        if chunks==0||chunks>1100{return 0;}
+        let total_chunks=chunks as u16;
         let mut sent_peers = 0usize;
 
-        for dc in channels {
+        for (peer,dc) in channels {
+            if !peer.frames_open.load(Ordering::Relaxed){continue;}
             // 若发送队列积压过多则跳过本帧，保证低延迟实时跟手
             if dc.buffered_amount().await > 512 * 1024 {
                 sent_peers += 1;
@@ -79,6 +95,7 @@ impl P2pManager {
             }
             let mut ok = true;
             for (idx, chunk) in jpeg.chunks(P2P_CHUNK_SIZE).enumerate() {
+                if !peer.frames_open.load(Ordering::Relaxed){ok=false;break;}
                 let mut pkt = Vec::with_capacity(8 + chunk.len());
                 pkt.extend_from_slice(&frame_id.to_be_bytes());
                 pkt.extend_from_slice(&(idx as u16).to_be_bytes());
@@ -103,8 +120,9 @@ impl P2pManager {
         sdp: String,
         ice_servers_val: Option<&Value>,
         signal_tx: mpsc::UnboundedSender<String>,
-        ctrl_in_tx: mpsc::UnboundedSender<(String, String)>,
+        ctrl_in_tx: mpsc::Sender<(String, String)>,
     ) -> Result<(), String> {
+        if !self.authorized.lock().map(|a|a.contains(&viewer_id)).unwrap_or(false){return Err("会话已结束".into());}
         // 先关闭该 viewer 旧的 PeerConnection
         self.remove_peer(&viewer_id).await;
 
@@ -141,9 +159,10 @@ impl P2pManager {
             frames_open: frames_open.clone(),
         });
 
-        if let Ok(mut map) = self.peers.lock() {
-            map.insert(viewer_id.clone(), peer);
-        }
+        let inserted={
+            if let Ok(active)=self.authorized.lock(){if active.contains(&viewer_id){if let Ok(mut map)=self.peers.lock(){map.insert(viewer_id.clone(),peer);true}else{false}}else{false}}else{false}
+        };
+        if !inserted{let _=pc.close().await;return Err("会话已结束".into());}
 
         // 监听本地 ICE 候选并通过信令发给控制端
         let sig_ice = signal_tx.clone();
@@ -184,7 +203,7 @@ impl P2pManager {
                 ) {
                     open.store(false, Ordering::Relaxed);
                     if let Ok(mut map) = peers.lock() {
-                        map.remove(&vid);
+                        if map.get(&vid).is_some_and(|p|Arc::ptr_eq(&p.frames_open,&open)){map.remove(&vid);}
                     }
                 }
             })
@@ -236,8 +255,13 @@ impl P2pManager {
                         let tx = c_tx.clone();
                         let v = vid.clone();
                         Box::pin(async move {
-                            if let Ok(txt) = String::from_utf8(msg.data.to_vec()) {
-                                let _ = tx.send((v, txt));
+                            if msg.data.len()<=2048{
+                                if let Ok(txt)=String::from_utf8(msg.data.to_vec()){
+                                    if serde_json::from_str::<Value>(&txt).ok().as_ref().and_then(|value|value.get("type")).and_then(|kind|kind.as_str())==Some("mouse_move"){
+                                        // Free pointer moves may be skipped rather than accumulating stale input.
+                                        let _=tx.try_send((v,txt));
+                                    }
+                                }
                             }
                         })
                     }));
@@ -298,6 +322,7 @@ impl P2pManager {
     }
 
     pub async fn close_all(&self) {
+        if let Ok(mut active)=self.authorized.lock(){active.clear();}
         let all: Vec<Arc<P2pPeer>> = self
             .peers
             .lock()

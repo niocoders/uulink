@@ -5,8 +5,7 @@ use crate::state::AppState;
 use axum::{extract::State, http::StatusCode, Json};
 use serde::Deserialize;
 use serde_json::json;
-use std::time::Duration;
-use tokio::net::TcpStream;
+
 
 pub async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
     let cfg = state.config.read().await.clone();
@@ -14,12 +13,21 @@ pub async fn status(State(state): State<AppState>) -> Json<serde_json::Value> {
         "initialized": cfg.initialized,
         "brand_name": cfg.brand_name,
         "version": env!("CARGO_PKG_VERSION"),
-        "db_mode": cfg.db_mode,
+        "db_mode": state.require_db().await.ok().map(|db|db.kind().as_str()).unwrap_or("sqlite"),
         "allow_register": cfg.allow_register,
         "public_url": cfg.public_url,
-        "ice_servers": cfg.ice_servers,
+        "ice_servers_configured": cfg.ice_servers.len(),
         "online_hosts": state.hosts.len(),
     }))
+}
+
+fn validate_setup_sqlite_path(path: &str) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    use std::path::{Component, Path};
+    let p = Path::new(path);
+    if p.is_absolute() || !p.starts_with("data") || p.components().any(|c| !matches!(c, Component::Normal(_))) || p.extension().and_then(|s| s.to_str()) != Some("db") {
+        return Err((StatusCode::BAD_REQUEST, Json(json!({"error":"网页安装仅允许 data/ 下的 .db 文件；其他路径请在服务器本地配置"}))));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -34,15 +42,20 @@ pub struct TestDbReq {
 }
 
 pub async fn test_db(
+    State(state): State<AppState>,
     Json(req): Json<TestDbReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    if state.config.read().await.initialized {
+        return Err((StatusCode::FORBIDDEN, Json(json!({"error":"安装向导已关闭；数据库迁移需独立管理员操作"}))));
+    }
     if req.db_mode == "sqlite" {
         let path = if req.sqlite_path.trim().is_empty() {
             "data/uulink.db"
         } else {
             req.sqlite_path.trim()
         };
-        Database::open(path).map_err(|e| {
+        validate_setup_sqlite_path(path)?;
+        Database::open(path).await.map_err(|e| {
             (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": e })),
@@ -54,34 +67,7 @@ pub async fn test_db(
         })));
     }
 
-    let host = req.host.trim();
-    let port = if req.port == 0 {
-        if req.db_mode == "postgres" { 5432 } else { 3306 }
-    } else {
-        req.port
-    };
-    if host.is_empty() {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": "请填写外部数据库主机地址" })),
-        ));
-    }
-
-    let addr = format!("{host}:{port}");
-    match tokio::time::timeout(Duration::from_secs(3), TcpStream::connect(&addr)).await {
-        Ok(Ok(_)) => Ok(Json(json!({
-            "ok": true,
-            "message": format!("TCP 连通性测试成功 ({addr})，系统将同时启用本地 SQLite 缓存保障高可用")
-        }))),
-        Ok(Err(e)) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": format!("无法连接 {addr}: {e}") })),
-        )),
-        Err(_) => Err((
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "ok": false, "error": format!("连接 {addr} 超时（3秒），请检查防火墙与端口") })),
-        )),
-    }
+    Err((StatusCode::NOT_IMPLEMENTED, Json(json!({"ok":false,"error":"安装向导仅初始化 SQLite；完成后可在管理员后台通过独立数据库迁移流程切换"}))))
 }
 
 #[derive(Deserialize)]
@@ -129,6 +115,12 @@ pub async fn complete(
         }
     }
 
+    if req.mode == "custom" && req.db_mode.as_deref().is_some_and(|m| m != "sqlite") {
+        return Err((StatusCode::NOT_IMPLEMENTED, Json(json!({"error":"请先使用 SQLite 初始化，完成后通过管理员后台迁移至已配置的外部数据库"}))));
+    }
+    if let Some(path) = req.sqlite_path.as_deref().filter(|p| !p.trim().is_empty()) {
+        validate_setup_sqlite_path(path.trim())?;
+    }
     let username = req.admin_username.trim();
     if username.len() < 3 || req.admin_password.len() < 6 {
         return Err((
@@ -138,6 +130,9 @@ pub async fn complete(
     }
 
     let mut cfg = state.config.write().await;
+    if cfg.initialized {
+        return Err((StatusCode::CONFLICT, Json(json!({"error":"服务端已初始化"}))));
+    }
     cfg.jwt_secret = generate_random_hex(32);
 
     if let Some(brand) = req.brand_name.filter(|s| !s.trim().is_empty()) {
@@ -169,10 +164,10 @@ pub async fn complete(
     } else {
         cfg.db_mode = "sqlite".to_string();
         cfg.sqlite_path = "data/uulink.db".to_string();
-        cfg.allow_register = true;
+        cfg.allow_register = false;
     }
 
-    let db = Database::open(&cfg.sqlite_path).map_err(|e| {
+    let db = Database::open(&cfg.sqlite_path).await.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "error": e })),
@@ -180,7 +175,7 @@ pub async fn complete(
     })?;
 
     let pwd_hash = hash_password(&req.admin_password);
-    let admin_user = db.create_user(username, &pwd_hash, "admin").map_err(|e| {
+    let admin_user = db.create_user(username, &pwd_hash, "admin").await.map_err(|e| {
         (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": e })),
@@ -195,7 +190,7 @@ pub async fn complete(
         )
     })?;
 
-    let token = issue_token(admin_user.id, &admin_user.username, &admin_user.role, &cfg.jwt_secret)
+    let token = issue_token(admin_user.id, &admin_user.username, &admin_user.role, &cfg.jwt_secret,admin_user.auth_epoch)
         .map_err(|e| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,

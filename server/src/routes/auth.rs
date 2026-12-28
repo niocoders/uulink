@@ -18,7 +18,7 @@ pub async fn login(
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
     let user = db
-        .find_user_by_username(req.username.trim())
+        .find_user_by_username(req.username.trim()).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?
         .ok_or_else(|| {
             (
@@ -27,15 +27,20 @@ pub async fn login(
             )
         })?;
 
-    if !verify_password(&req.password, &user.password_hash) {
+    if user.auth_epoch<0 || !verify_password(&req.password, &user.password_hash) {
         return Err((
             StatusCode::UNAUTHORIZED,
             Json(json!({ "error": "用户名或密码错误" })),
         ));
     }
 
+    if !user.password_hash.starts_with("$argon2id$") {
+        let upgraded = hash_password(&req.password);
+        db.update_user_password_hash(user.id, &user.password_hash, &upgraded).await
+            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error":"账户安全升级失败，请稍后重试"}))))?;
+    }
     let secret = state.config.read().await.jwt_secret.clone();
-    let token = issue_token(user.id, &user.username, &user.role, &secret).map_err(|e| {
+    let token = issue_token(user.id, &user.username, &user.role, &secret,user.auth_epoch).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
 
@@ -71,10 +76,10 @@ pub async fn register(
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
     let pwd_hash = hash_password(&req.password);
-    let user = db.create_user(username, &pwd_hash, "user").map_err(|e| {
+    let user = db.create_user(username, &pwd_hash, "user").await.map_err(|e| {
         (StatusCode::BAD_REQUEST, Json(json!({ "error": e })))
     })?;
-    let token = issue_token(user.id, &user.username, &user.role, &cfg.jwt_secret).map_err(|e| {
+    let token = issue_token(user.id, &user.username, &user.role, &cfg.jwt_secret,user.auth_epoch).map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
 

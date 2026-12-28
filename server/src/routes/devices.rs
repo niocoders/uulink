@@ -1,9 +1,9 @@
-use crate::auth::{decode_token, AuthUser};
+use crate::auth::{can_control_device, can_manage_device, AuthUser};
 use crate::db::DeviceRecord;
 use crate::state::{AppState, MonitorInfo};
 use axum::{
     extract::{Path, State},
-    http::{header, HeaderMap, StatusCode},
+    http::StatusCode,
     Json,
 };
 use chrono::Utc;
@@ -36,7 +36,7 @@ pub async fn list(
     } else {
         Some(claims.sub)
     };
-    let records = db.list_devices(owner_filter).map_err(|e| {
+    let records = db.list_devices(owner_filter).await.map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
 
@@ -85,28 +85,14 @@ fn default_os() -> String {
 
 pub async fn register(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    AuthUser(claims): AuthUser,
     Json(req): Json<RegisterDeviceReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
 
-    let mut owner_id: Option<i64> = None;
-    if let Some(auth_hdr) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(tok) = auth_hdr
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_hdr.strip_prefix("bearer "))
-        {
-            let secret = state.config.read().await.jwt_secret.clone();
-            if let Ok(claims) = decode_token(tok.trim(), &secret) {
-                owner_id = Some(claims.sub);
-            }
-        }
-    }
+    let owner_id = Some(claims.sub);
 
     let rec = DeviceRecord {
         device_id: req.device_id.trim().to_string(),
@@ -119,7 +105,7 @@ pub async fn register(
         last_ip: String::new(),
         last_seen: Utc::now().to_rfc3339(),
     };
-    db.upsert_device(&rec).map_err(|e| {
+    db.upsert_device(&rec).await.map_err(|e| {
         (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e })))
     })?;
 
@@ -142,30 +128,38 @@ pub async fn update(
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    let bind_uid = if req.bind_to_me.unwrap_or(false) {
-        Some(claims.sub)
-    } else {
-        None
-    };
+    let device = db.get_device(&device_id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    if !can_manage_device(&claims, device.as_ref()) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "没有该设备的管理权限" }))));
+    }
+    let bind_uid = None; // Ownership transfers require a separate verified enrollment flow.
     db.update_device_meta(
         &device_id,
         req.remark.as_deref(),
-        req.access_password.as_deref(),
+        None, // Access codes are not accepted as authorization in this release.
         bind_uid,
-    )
+    ).await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     Ok(Json(json!({ "ok": true })))
 }
 
 pub async fn remove(
     State(state): State<AppState>,
-    AuthUser(_claims): AuthUser,
+    AuthUser(claims): AuthUser,
     Path(device_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let _gate=state.update_gate.lock().await;
     let db = state.require_db().await.map_err(|e| {
         (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": e })))
     })?;
-    db.delete_device(&device_id)
+    let device = db.get_device(&device_id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    if !can_manage_device(&claims, device.as_ref()) {
+        return Err((StatusCode::FORBIDDEN, Json(json!({ "error": "没有该设备的管理权限" }))));
+    }
+    if state.hosts.contains_key(&device_id) {
+        return Err((StatusCode::CONFLICT, Json(json!({"error":"请先在本机停止被控服务，再删除设备"}))));
+    }
+    db.delete_device(&device_id).await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
     Ok(Json(json!({ "ok": true })))
 }
@@ -179,7 +173,7 @@ pub struct VerifyDeviceReq {
 
 pub async fn verify(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    AuthUser(claims): AuthUser,
     Json(req): Json<VerifyDeviceReq>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
     let db = state.require_db().await.map_err(|e| {
@@ -193,42 +187,12 @@ pub async fn verify(
         ));
     }
 
-    let dev = db.get_device(&req.device_id).ok().flatten();
-    let mut authorized = false;
-
-    if let Some(auth_hdr) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(tok) = auth_hdr
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_hdr.strip_prefix("bearer "))
-        {
-            let secret = state.config.read().await.jwt_secret.clone();
-            if let Ok(claims) = decode_token(tok.trim(), &secret) {
-                if claims.role == "admin"
-                    || dev.as_ref().and_then(|d| d.owner_id) == Some(claims.sub)
-                {
-                    authorized = true;
-                }
-            }
-        }
-    }
-
-    if !authorized {
-        if let Some(ref d) = dev {
-            if d.access_password.is_empty() || d.access_password == req.password {
-                authorized = true;
-            }
-        } else {
-            authorized = true;
-        }
-    }
-
+    let dev = db.get_device(&req.device_id).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": e }))))?;
+    let authorized = can_control_device(&claims, dev.as_ref());
     if !authorized {
         return Err((
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "访问密码错误" })),
+            Json(json!({ "error": "请登录设备所属账号；跨账号控制需要单独授权" })),
         ));
     }
 

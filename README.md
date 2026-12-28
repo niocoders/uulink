@@ -1,75 +1,33 @@
-# UULink — 超轻量 Rust + Tauri v2 远程控制软件（含 Web 网页直控 + Windows MSTSC 穿透）
+# UULink — Rust + Tauri 远程桌面
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
-[![Build & Release](https://github.com/niocoders/uulink/actions/workflows/build-release.yml/badge.svg)](https://github.com/niocoders/uulink/actions/workflows/build-release.yml)
+MIT 许可；面向合法、经设备所有人授权的自部署远程办公与技术支持。Rust/Axum 服务端、Vue 3 网页、Rust/Tauri 原生客户端。
 
-纯自研、**MIT 开源商用友好**的超轻量级远程控制全栈系统：
-- **服务端（Rust 单体，`axum + 内置 SQLite + 内嵌前端`）**：单文件约 **10 MB**，常驻内存仅 **~25 MB**，无需预先安装 MySQL / Redis / Nginx；启动后打开浏览器即可在页面上**一键自动安装**或**自定义数据库与网络配置**！
-- **客户端（Rust + Tauri v2 + Vue 3）**：安装包仅 **~8–12 MB**（比 Electron 小 10 倍），常驻内存 **~40 MB**，原生实现多屏采集、高优先级键鼠控制、隐私屏、文件传输、剪贴板与系统托盘！
-- **双模连接**：页面上每台在线设备同时支持 **🌐 网页在线控制（免装软件）** 与 **🪟 Windows 原生 MSTSC (RDP 3389) 加密穿透（一键下载 `.rdp` 或桌面端直拉 `mstsc.exe`）**！
+> **v0.4.1 候选补丁**：此分支包含安全与稳定性调整，尚需 CI 和真实设备回归。已有 v0.4.0 安装包见 [Releases](https://github.com/niocoders/uulink/releases)。禁止把源码中未验证的功能宣传为商用就绪。
 
----
+## 能力与限制
 
-## 核心功能矩阵
+| 模块 | 当前范围 |
+|---|---|
+| 账号与控制 | 登录账号登记设备；仅设备所属账号控制；跨账号需额外经同意的未来授权流程。全局管理员查看管理全站信息，管理不等于自动接管。 |
+| Web 远控 | 浏览器 Canvas、JPEG 流、键鼠、显示器选择；WebSocket 中继与 WebRTC DataChannel，实际直连或 TURN 取决于网络。 |
+| 画质 | JPEG 原始分辨率、软件编码、预设帧率最高目标 120 FPS；4K/144Hz、硬件编解码尚未实测。 |
+| RDP | 旧式透明转发仅在可信私有网络中显式开启，默认禁用；不推荐直接公网暴露。 |
+| 文件 | 本机用户下载目录（或 Home）下 UULink Transfers，共享范围受限、25 MiB 上限、禁止覆盖；分块续传待实现。 |
+| 更新 | 只检查 GitHub 官方版本；未启用可信签名链前不自动执行安装包。 |
+| 数据库 | 候选增加 SQLx SQLite / PostgreSQL / MySQL 多引擎与停机迁移、目标验证、旧库保留；真实外部引擎 CI 与维护切流尚待验收。 |
+| 管理台 | 管理员默认进入全局后台；概览、用户查询、设备状态、基础配置。角色生命周期和审计待实现。 |
+| 客户端 | Windows 桌面安装包、服务端 Linux/Windows；Linux 客户端需要当前 CI 验证，macOS 不在本阶段承诺范围。 |
 
-| 功能 | 支持情况 | 说明 |
-| :--- | :---: | :--- |
-| **服务端网页初始化向导** | ✅ | 首次启动打开 `http://IP:9527`，支持 **⚡ 一键自动安装（SQLite 零依赖）** 或 **⚙️ 自定义配置（外部 MySQL/Postgres 连通性检测、STUN/TURN、注册策略）** |
-| **网页在线直控所有设备** | ✅ | 无需安装客户端，浏览器登录即可实时操控远程桌面（Canvas 高速帧渲染 + 鼠标/键盘/滚轮/组合键） |
-| **Windows MSTSC (RDP) 穿透** | ✅ | 服务端动态开辟加密隧道，网页一键下载 `.rdp` 文件双击直连，Windows 桌面端一键直拉 `mstsc.exe`，客户端自带一键开启本机 3389 远程桌面 |
-| **悬浮磨砂 HUD 控制栏** | ✅ | 顶部毛玻璃控制条实时显示延迟(ms)/FPS/分辨率，支持办公真彩 4:4:4 / 4K 超清 / 144Hz 极速 / 弱网省流切换 |
-| **多屏枚举与一键切屏** | ✅ | Rust 原生枚举所有物理/虚拟显示器，控制端一键切换 |
-| **隐私屏（黑屏防窥）** | ✅ | 远程一键开启被控端全屏防窥遮罩，断开连接自动恢复 |
-| **跨端文件传输 + 剪贴板** | ✅ | 远程目录浏览、文件上传下载、双向剪贴板同步 |
-| **账号体系 + 设备管理后台** | ✅ | 多端设备自动绑定、自定义设备备注、无人值守密码、管理员全站设备一键接管与配置热更新 |
+## 构建及运维
 
----
+查看 [工程路线](docs/commercial-readiness.md) 与 [仓库规则](AGENTS.md)。每次提交不自动发布新版本，版本号按 MAJOR.MINOR.PATCH 统一，准备发布时运行 `node scripts/check-version.mjs`。
 
-## 一、服务端 3 秒一键安装（Linux 全发行版通用，1核 512M 即可流畅运行）
+仅在本人或明确有权管理的服务器和设备上安装。生产环境请以 HTTPS/WSS 反向代理及可信网络隔离为前提，禁止直接暴露未加固的管理端口。首次安装请在受信网络中完成，默认关闭开放注册。RDP 要求管理员在可信内网显式配置私有监听地址；没有配置时保持关闭。
 
-> **国内云服务器（阿里云 / 腾讯云 / 华为云，强烈推荐直接复制下面这条，全程走镜像加速）：**
-```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/niocoders/uulink/main/install-server.sh | sudo MIRROR_PREFIX=https://gh-proxy.com/ bash
-```
+数据库初次初始化使用 SQLite；多引擎切换须按 [维护迁移流程](docs/database-migration.md)，禁止直接改 db_mode 字段。外部数据库的正式自动程序升级仍待原生备份验证。
 
-> **海外服务器：**
-```bash
-curl -fsSL https://raw.githubusercontent.com/niocoders/uulink/main/install-server.sh | sudo bash
-```
-
-> ⚠️ **云服务器必看**：安装完成后，请务必在阿里云/腾讯云控制台 **「安全组 → 入方向」** 放行 **TCP `9527`** 端口（以及 MSTSC 穿透所需的 **TCP `13389-13489`** 端口），然后在浏览器打开 **`http://你的公网IP:9527`** 即可！
-
-### Docker 单容器部署（可选）
-```bash
-git clone https://github.com/niocoders/uulink.git
-cd uulink
-docker compose up -d
-```
-
----
-
-## 二、客户端下载与云端自定义打包
-
-* 直接前往 [Releases](https://github.com/niocoders/uulink/releases) 下载：
-  * **Windows x64**：`UULink_x.x.x_x64-setup.exe` / `.msi`（仅 ~10 MB）
-  * **Linux x64**：`uulink_x.x.x_amd64.deb`
-  * **服务端单文件**：`uulink-server-linux-x86_64` / `uulink-server-windows-x86_64.exe`
-* **预置你自己的服务器地址打包**：进入仓库 **Actions → Build & Release UULink → Run workflow**，填入 `server_url`（如 `https://desk.example.com`）和 `release_tag`，云端自动编译发布！
-
----
-
-## 三、项目架构
-
-```text
-uulink/
-├── server/          # Rust 单体服务端 (axum + rusqlite bundled + rust-embed + MSTSC TCP 隧道)
-├── web-ui/          # 极简 Vue 3 + TS 商用前端（安装向导 + 远程主控台 + 全屏 HUD + 管理台，同时供 Web 与 Tauri 复用）
-├── client/          # Rust + Tauri v2 原生客户端（xcap 多屏采集 + enigo 键鼠 + RDP 桥接 + 隐私屏 + 文件 + 剪贴板 + 系统托盘）
-├── install-server.sh
-├── Dockerfile & docker-compose.yml
-└── .github/workflows/build-release.yml
-```
+已有安装脚本和容器配置可供自行审查：[`install-server.sh`](install-server.sh)、[`docker-compose.yml`](docker-compose.yml)。正式发布需 Windows 及 Linux 适用构建和测试全部通过。
 
 ## License
 
-MIT License
+[MIT](LICENSE)

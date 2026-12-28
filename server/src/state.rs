@@ -8,7 +8,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
 
-pub type WsSender = mpsc::UnboundedSender<Message>;
+#[derive(Clone)]
+pub struct WsSender(crate::realtime_queue::QueueSender<Message,Arc<Vec<u8>>>);
+impl WsSender{
+    pub fn send(&self,message:Message)->Result<(),()>{
+        let bytes=match &message{Message::Text(s)=>s.len(),Message::Binary(b)|Message::Ping(b)|Message::Pong(b)=>b.len(),_=>128};
+        self.0.send(message,bytes)
+    }
+    pub fn frame(&self,frame:Arc<Vec<u8>>)->Result<(),()> { self.0.frame(frame) }
+}
+pub fn ws_queue()->(WsSender,crate::realtime_queue::QueueReceiver<Message,Arc<Vec<u8>>>){
+    let(tx,rx)=crate::realtime_queue::queue();(WsSender(tx),rx)
+}
 pub type RdpBridgePair = (
     mpsc::UnboundedSender<Vec<u8>>,
     Option<mpsc::UnboundedReceiver<Vec<u8>>>,
@@ -44,6 +55,8 @@ pub struct AppState {
     pub hosts: Arc<DashMap<String, OnlineHost>>,
     pub rdp_streams: Arc<DashMap<String, RdpBridgePair>>,
     pub started_at: DateTime<Utc>,
+    pub update_gate: Arc<tokio::sync::Mutex<()>>,
+    pub tickets:Arc<crate::tickets::TicketStore>,
 }
 
 impl AppState {
@@ -55,6 +68,8 @@ impl AppState {
             hosts: Arc::new(DashMap::new()),
             rdp_streams: Arc::new(DashMap::new()),
             started_at: Utc::now(),
+            update_gate: Arc::new(tokio::sync::Mutex::new(())),
+            tickets:Arc::new(crate::tickets::TicketStore::default()),
         }
     }
 

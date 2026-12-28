@@ -1,6 +1,9 @@
 use crate::capture::{capture_jpeg, list_monitors};
+use crate::realtime_queue::{Delivery,QueueSender};
+use crate::stream_policy::StreamPolicy;
 use crate::files::{list_dir, read_file_b64, write_file_b64};
-use crate::input::{handle_key, handle_key_combo, handle_mouse_button, handle_mouse_move, handle_mouse_wheel};
+use crate::input::{InputWorker,InputCommand,canonical_key,valid_key,valid_button};
+use crate::input_state::InputState;
 use crate::p2p::P2pManager;
 use crate::privacy::set_privacy_curtain;
 use crate::rdp::bridge_rdp_stream;
@@ -9,20 +12,28 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::Duration;
-use tauri::AppHandle;
+use tauri::{AppHandle,Manager};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::{Message,client::IntoClientRequest,http::header::AUTHORIZATION}};
 
+#[derive(Clone)]
+struct HostOutput(QueueSender<Message,Vec<u8>>);
+impl HostOutput{
+    fn send(&self,msg:Message)->Result<(),()>{
+        let bytes=match &msg{Message::Text(s)=>s.len(),Message::Binary(b)|Message::Ping(b)|Message::Pong(b)=>b.len(),_=>128};
+        self.0.send(msg,bytes)
+    }
+    fn frame(&self,frame:Vec<u8>)->Result<(),()>{self.0.frame(frame)}
+}
 pub struct HostAgentConfig {
     pub server_url: String,
     pub device_id: String,
     pub hostname: String,
     pub os: String,
     pub token: String,
-    pub access_password: String,
 }
 
 fn http_to_ws(base: &str) -> String {
@@ -36,39 +47,40 @@ fn http_to_ws(base: &str) -> String {
     }
 }
 
+fn tray_status(app:&AppHandle,label:&str){if let Some(tray)=app.tray_by_id("uulink-main"){let _=tray.set_tooltip(Some(label));}}
+
 pub async fn run_host_agent(
     app: AppHandle,
     cfg: HostAgentConfig,
     stop_flag: Arc<AtomicBool>,
     privacy_state: Arc<AtomicBool>,
     active_viewers: Arc<AtomicUsize>,
+    connected:Arc<AtomicBool>,
 ) {
     let ws_base = http_to_ws(&cfg.server_url);
 
     while !stop_flag.load(Ordering::Relaxed) {
-        let ws_url = format!(
-            "{}/ws/host/{}?name={}&os={}&password={}&token={}",
-            ws_base,
-            urlencoding::encode(&cfg.device_id),
-            urlencoding::encode(&cfg.hostname),
-            urlencoding::encode(&cfg.os),
-            urlencoding::encode(&cfg.access_password),
-            urlencoding::encode(&cfg.token),
-        );
-
-        let Ok((ws_stream, _)) = connect_async(&ws_url).await else {
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            continue;
+        connected.store(false,Ordering::Relaxed);
+        tray_status(&app,"UULink · 本机已允许被控，正在连接");
+        let ws_url=format!("{}/ws/host/{}?name={}&os={}",ws_base,urlencoding::encode(&cfg.device_id),urlencoding::encode(&cfg.hostname),urlencoding::encode(&cfg.os));
+        // Native clients can authenticate without putting bearer credentials in query strings.
+        let Ok(mut request)=ws_url.into_client_request() else{break;};
+        let Ok(value)=format!("Bearer {}",cfg.token).parse() else{break;};
+        request.headers_mut().insert(AUTHORIZATION,value);
+        let Ok(Ok((ws_stream,_)))=tokio::time::timeout(Duration::from_secs(8),connect_async(request)).await else{
+            tokio::time::sleep(Duration::from_secs(2)).await;continue
         };
-
+        if stop_flag.load(Ordering::Relaxed){break;}
         let (mut ws_tx, mut ws_rx) = ws_stream.split();
-        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Message>();
+        let (reliable, mut out_rx) = crate::realtime_queue::queue();
+        let out_tx=HostOutput(reliable);
 
         // 上报显示器列表
         let monitors = list_monitors();
         let _ = out_tx.send(Message::Text(
             json!({ "type": "monitors", "monitors": monitors }).to_string(),
         ));
+        let _=out_tx.send(Message::Text(json!({"type":"ping","ts":0}).to_string()));
 
         let viewer_count = active_viewers.clone();
         viewer_count.store(0, Ordering::Relaxed);
@@ -76,11 +88,12 @@ pub async fn run_host_agent(
         let target_fps = Arc::new(AtomicU32::new(60));
         let target_quality = Arc::new(AtomicU8::new(82));
         let target_scale_pct = Arc::new(AtomicU8::new(100));
+        let stream_policy=Arc::new(Mutex::new(StreamPolicy::default()));
 
         // WebRTC UDP P2P 打洞管理器（打洞成功直传视频帧与键鼠，0 服务器带宽消耗）
         let p2p = P2pManager::new();
         let (p2p_sig_tx, mut p2p_sig_rx) = mpsc::unbounded_channel::<String>();
-        let (p2p_ctrl_tx, mut p2p_ctrl_rx) = mpsc::unbounded_channel::<(String, String)>();
+        let (p2p_ctrl_tx, mut p2p_ctrl_rx) = mpsc::channel::<(String,String)>(32);
 
         let out_tx_sig = out_tx.clone();
         let sig_fwd_task = tokio::spawn(async move {
@@ -93,13 +106,15 @@ pub async fn run_host_agent(
 
         // 发送协程
         let stop_send = stop_flag.clone();
-        let send_task = tokio::spawn(async move {
+        let mut send_task = tokio::spawn(async move {
             while !stop_send.load(Ordering::Relaxed) {
                 match tokio::time::timeout(Duration::from_millis(500), out_rx.recv()).await {
-                    Ok(Some(msg)) => {
-                        if ws_tx.send(msg).await.is_err() {
-                            break;
-                        }
+                    Ok(Some(delivery)) => {
+                        let result=match delivery{
+                            Delivery::Reliable(queued)=>tokio::time::timeout(Duration::from_secs(8),ws_tx.send(queued.message)).await,
+                            Delivery::Frame(frame)=>tokio::time::timeout(Duration::from_secs(8),ws_tx.send(Message::Binary(frame))).await,
+                        };
+                        if !matches!(result,Ok(Ok(()))){break;}
                     }
                     Ok(None) => break,
                     Err(_) => {}
@@ -116,8 +131,11 @@ pub async fn run_host_agent(
         let stop_stream = stop_flag.clone();
         let tx_stream = out_tx.clone();
         let p2p_stream = p2p.clone();
+        let policy_stream=stream_policy.clone();
 
         let stream_task = tokio::spawn(async move {
+            let mut last_target=(0u32,0u8,0u8,0u32);
+            let mut adaptive_quality=82u8;let mut adaptive_scale=100u8;let mut recovery=0u32;
             while !stop_stream.load(Ordering::Relaxed) {
                 let total_viewers = vc_stream.load(Ordering::Relaxed);
                 if total_viewers == 0 {
@@ -125,26 +143,44 @@ pub async fn run_host_agent(
                     continue;
                 }
                 let mon = mon_stream.load(Ordering::Relaxed);
-                let fps = fps_stream.load(Ordering::Relaxed).clamp(10, 120);
-                let qual = qual_stream.load(Ordering::Relaxed);
-                let scale = (scale_stream.load(Ordering::Relaxed) as f32) / 100.0;
+                let policy=policy_stream.lock().map(|p|*p).unwrap_or_default().normalized();
+                let (fps,requested_quality,requested_scale)=policy.request(fps_stream.load(Ordering::Relaxed) as u64,qual_stream.load(Ordering::Relaxed) as u64,scale_stream.load(Ordering::Relaxed) as f64/100.0);
+                let target=(fps,requested_quality,requested_scale,policy.max_bitrate_mbps);
+                if target!=last_target{last_target=target;adaptive_quality=requested_quality;adaptive_scale=requested_scale;recovery=0;}
+                let qual=adaptive_quality;let scale=adaptive_scale as f32/100.0;
 
+                let frame_start = tokio::time::Instant::now();
                 let frame_res = tokio::task::spawn_blocking(move || capture_jpeg(mon, qual, scale))
                     .await
                     .ok()
                     .and_then(|r| r.ok());
 
-                if let Some(jpeg) = frame_res {
-                    // 优先通过 P2P UDP DataChannel 直传；仅在仍有非 P2P 控制端时走服务端中继
-                    let p2p_sent = p2p_stream.broadcast_frame(&jpeg).await;
-                    if total_viewers > p2p_sent {
-                        if tx_stream.send(Message::Binary(jpeg)).is_err() {
-                            break;
+                let mut interval_ms=policy.interval_ms(fps,0);
+                if let Some(jpeg)=frame_res {
+                    let bytes=jpeg.len() as u64;
+                    let target_bytes=policy.target_frame_bytes(fps);
+                    // Adapt quality/scale to the encoded payload budget. Raise settings slowly after recovery.
+                    if bytes>target_bytes.saturating_mul(5)/4 {
+                        recovery=0;
+                        if adaptive_quality>35{adaptive_quality=adaptive_quality.saturating_sub(5).max(35);}
+                        else{adaptive_scale=adaptive_scale.saturating_sub(8).max(30);}
+                    }else if bytes<target_bytes.saturating_mul(2)/3{
+                        recovery=recovery.saturating_add(1);
+                        if recovery>=fps.max(10){
+                            if adaptive_scale<requested_scale{adaptive_scale=adaptive_scale.saturating_add(5).min(requested_scale);}
+                            else{adaptive_quality=adaptive_quality.saturating_add(3).min(requested_quality);}
+                            recovery=0;
                         }
+                    }else{recovery=0;}
+                    // A huge frame should not freeze the remote screen for many seconds. Retry at lower settings.
+                    if bytes<=16*1024*1024 && (bytes<=policy.bytes_per_second().saturating_mul(2)||(adaptive_quality==35&&adaptive_scale==30)) {
+                        interval_ms=policy.interval_ms(fps,jpeg.len());
+                        let p2p_sent=p2p_stream.broadcast_frame(&jpeg).await;
+                        if total_viewers>p2p_sent && tx_stream.frame(jpeg).is_err(){break;}
                     }
                 }
-                let interval_ms = (1000 / fps).max(8) as u64;
-                tokio::time::sleep(Duration::from_millis(interval_ms)).await;
+                let frame_interval=Duration::from_millis(interval_ms);
+                tokio::time::sleep(frame_interval.saturating_sub(frame_start.elapsed())).await;
             }
         });
 
@@ -163,9 +199,12 @@ pub async fn run_host_agent(
             }
         });
 
+        let mut inputs=InputState::default();
+        let input_worker=InputWorker::start();
         // 接收并执行来自控制端的全部高优先级指令（同时监听 WebSocket 信令与 P2P UDP ctrl 通道）
         while !stop_flag.load(Ordering::Relaxed) {
             let incoming_txt: Option<(String, String)> = tokio::select! {
+                _ = &mut send_task => break,
                 p2p_msg = p2p_ctrl_rx.recv() => {
                     p2p_msg
                 }
@@ -182,7 +221,7 @@ pub async fn run_host_agent(
                 if let Ok(val) = serde_json::from_str::<Value>(&txt) {
                     let mtype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     let viewer_id = if !forced_vid.is_empty() {
-                        forced_vid
+                        forced_vid.clone()
                     } else {
                         val.get("viewer_id")
                             .and_then(|v| v.as_str())
@@ -190,7 +229,14 @@ pub async fn run_host_agent(
                             .to_string()
                     };
 
+                    // Only free pointer motion may use the lossy direct queue. Ordered key/button events use WS.
+                    if !forced_vid.is_empty()&&mtype!="mouse_move"{continue;}
+                    if !viewer_id.is_empty()&&!matches!(mtype,"viewer_joined"|"viewer_left")&&!inputs.active(&viewer_id){continue;}
                     match mtype {
+                        "error" if forced_vid.is_empty() && viewer_id.is_empty() => {
+                            stop_flag.store(true, Ordering::Relaxed);
+                            break;
+                        }
                         "p2p_offer" => {
                             if let Some(sdp) = val.get("sdp").and_then(|v| v.as_str()) {
                                 let p2p_c = p2p.clone();
@@ -215,44 +261,51 @@ pub async fn run_host_agent(
                                 });
                             }
                         }
+                        "pong" if forced_vid.is_empty()&&viewer_id.is_empty() => {
+                            if !connected.swap(true,Ordering::Relaxed){tray_status(&app,"UULink · 已连接，等待所属账号远控");}
+                        }
                         "viewer_joined" | "viewer_left" => {
-                            let cnt = val
-                                .get("viewer_count")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0) as usize;
-                            viewer_count.store(cnt, Ordering::Relaxed);
-                            if mtype == "viewer_left" && !viewer_id.is_empty() {
-                                let p2p_c = p2p.clone();
-                                let vid_c = viewer_id.clone();
-                                tokio::spawn(async move {
-                                    p2p_c.remove_peer(&vid_c).await;
-                                });
+                            if mtype=="viewer_joined"{inputs.join(&viewer_id);p2p.authorize(&viewer_id);}
+                            else{
+                                let release=inputs.leave(&viewer_id);
+                                viewer_count.store(inputs.count(),Ordering::Relaxed);
+                                let _=tokio::join!(input_worker.send(InputCommand::Release(release)),p2p.revoke(&viewer_id));
                             }
+                            let cnt=inputs.count();
+                            let previous=viewer_count.swap(cnt,Ordering::Relaxed);
+                            connected.store(true,Ordering::Relaxed);
+                            tray_status(&app,&if cnt>0{format!("UULink · 正在被控（{cnt} 个会话），可暂停")}else{"UULink · 已连接，等待远控".into()});
+                            if previous==0&&cnt>0{if let Some(window)=app.get_webview_window("main"){let _=window.show();let _=window.set_focus();}}
                             if cnt == 0 && privacy_state.load(Ordering::Relaxed) {
                                 let _ = set_privacy_curtain(&app, false);
                                 privacy_state.store(false, Ordering::Relaxed);
                             }
                         }
-                            "stream_config" => {
-                                if let Some(m) = val.get("monitor").and_then(|v| v.as_u64()) {
-                                    target_monitor.store(m as usize, Ordering::Relaxed);
+                            "stream_policy" if forced_vid.is_empty() && viewer_id.is_empty() => {
+                                if !connected.swap(true,Ordering::Relaxed){tray_status(&app,"UULink · 已连接，等待所属账号远控");}
+                                if let Some(raw)=val.get("policy"){
+                                    if let Ok(policy)=serde_json::from_value::<StreamPolicy>(raw.clone()){
+                                        let policy=policy.normalized();
+                                        if let Ok(mut p)=stream_policy.lock(){*p=policy;}
+                                        if viewer_count.load(Ordering::Relaxed)==0{
+                                            target_fps.store(policy.default_fps,Ordering::Relaxed);
+                                            target_quality.store(policy.default_quality,Ordering::Relaxed);
+                                        }
+                                    }
                                 }
-                                if let Some(f) = val.get("fps").and_then(|v| v.as_u64()) {
-                                    target_fps.store(f as u32, Ordering::Relaxed);
-                                }
-                                if let Some(q) = val.get("quality").and_then(|v| v.as_u64()) {
-                                    target_quality.store(q as u8, Ordering::Relaxed);
-                                }
-                                if let Some(s) = val.get("scale").and_then(|v| v.as_f64()) {
-                                    target_scale_pct
-                                        .store((s * 100.0).clamp(30.0, 100.0) as u8, Ordering::Relaxed);
-                                }
+                            }
+                            "stream_config" if forced_vid.is_empty() => {
+                                if let Some(m)=val.get("monitor").and_then(|v|v.as_u64()){target_monitor.store(m.min(64) as usize,Ordering::Relaxed);}
+                                let policy=stream_policy.lock().map(|p|*p).unwrap_or_default().normalized();
+                                let(fps,q,s)=policy.request(val.get("fps").and_then(|v|v.as_u64()).unwrap_or(policy.default_fps as u64),val.get("quality").and_then(|v|v.as_u64()).unwrap_or(policy.default_quality as u64),val.get("scale").and_then(|v|v.as_f64()).unwrap_or(1.0));
+                                target_fps.store(fps,Ordering::Relaxed);target_quality.store(q,Ordering::Relaxed);target_scale_pct.store(s,Ordering::Relaxed);
                             }
                             "mouse_move" => {
                                 let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                 let y = val.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0);
                                 let m = val.get("monitor").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                                tokio::task::spawn_blocking(move || handle_mouse_move(x, y, m));
+                                let command=InputCommand::Move{nx:x,ny:y,monitor:m};
+                                if !forced_vid.is_empty(){input_worker.free_move(command);}else{let _=input_worker.send(command).await;}
                             }
                             "mouse_down" | "mouse_up" => {
                                 let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);
@@ -263,24 +316,23 @@ pub async fn run_host_agent(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("left")
                                     .to_string();
-                                let down = mtype == "mouse_down";
-                                tokio::task::spawn_blocking(move || {
-                                    handle_mouse_button(x, y, m, &btn, down);
-                                });
+                                let down=mtype=="mouse_down";
+                                if valid_button(&btn)&&inputs.button(&viewer_id,&btn,down){
+                                    let _=input_worker.send(InputCommand::Button{nx:x,ny:y,monitor:m,button:btn,down}).await;
+                                }
                             }
                             "mouse_wheel" => {
                                 let dx = val.get("dx").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
                                 let dy = val.get("dy").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-                                tokio::task::spawn_blocking(move || handle_mouse_wheel(dx, dy));
+                                let _=input_worker.send(InputCommand::Wheel{dx,dy}).await;
                             }
                             "key_down" | "key_up" => {
                                 let key = val
                                     .get("key")
                                     .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let down = mtype == "key_down";
-                                tokio::task::spawn_blocking(move || handle_key(&key, down));
+                                    .unwrap_or("");
+                                let key=canonical_key(key);let down=mtype=="key_down";
+                                if valid_key(&key)&&inputs.key(&viewer_id,&key,down){let _=input_worker.send(InputCommand::Key{key,down}).await;}
                             }
                             "key_combo" => {
                                 let keys: Vec<String> = val
@@ -292,14 +344,13 @@ pub async fn run_host_agent(
                                             .collect()
                                     })
                                     .unwrap_or_default();
-                                tokio::task::spawn_blocking(move || handle_key_combo(&keys));
+                                let mut unique=std::collections::HashSet::new();
+                                let keys:Vec<_>=keys.into_iter().take(8).map(|k|canonical_key(&k)).filter(|k|valid_key(k)&&!inputs.key_held(k)&&unique.insert(k.clone())).collect();
+                                let _=input_worker.send(InputCommand::Combo(keys)).await;
                             }
                             "privacy_screen" => {
-                                let enabled =
-                                    val.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false);
-                                if set_privacy_curtain(&app, enabled).is_ok() {
-                                    privacy_state.store(enabled, Ordering::Relaxed);
-                                }
+                                // A WebView overlay is not a true privacy display and must not obscure the local user.
+                                let _=out_tx.send(Message::Text(json!({"type":"privacy_status","viewer_id":viewer_id,"enabled":false,"supported":false}).to_string()));
                             }
                             "clipboard_set" => {
                                 if let Some(text) = val.get("text").and_then(|v| v.as_str()) {
@@ -431,15 +482,19 @@ pub async fn run_host_agent(
             }
         }
 
-        sig_fwd_task.abort();
-        send_task.abort();
-        stream_task.abort();
-        hb_task.abort();
-        p2p.close_all().await;
+        active_viewers.store(0,Ordering::Relaxed);
+        stream_task.abort();sig_fwd_task.abort();send_task.abort();hb_task.abort();
+        let release=inputs.drain();
+        let _=tokio::join!(input_worker.send(InputCommand::Release(release)),p2p.close_all());
+        input_worker.shutdown().await;
+        if privacy_state.swap(false, Ordering::Relaxed) { let _ = set_privacy_curtain(&app, false); }
         active_viewers.store(0, Ordering::Relaxed);
+        connected.store(false,Ordering::Relaxed);
 
         if !stop_flag.load(Ordering::Relaxed) {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     }
+    connected.store(false,Ordering::Relaxed);active_viewers.store(0,Ordering::Relaxed);
+    tray_status(&app,"UULink · 本机被控已暂停");
 }

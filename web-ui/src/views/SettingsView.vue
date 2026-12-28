@@ -68,19 +68,20 @@
               v-model="serverInput"
               class="input mono"
               style="font-size: 14px"
-              placeholder="例如：http://123.45.67.89:9527 或 https://desk.example.com"
+              placeholder="例如：http://127.0.0.1:9527 或 https://desk.example.com"
+              :disabled="probing || applyingServer"
               @keyup.enter="saveAndApplyServer"
             />
             <button
               class="btn"
-              :disabled="probing"
+              :disabled="probing || applyingServer"
               @click="testConnection"
             >
               {{ probing ? '测速中...' : '测试连接' }}
             </button>
             <button
               class="btn btn-primary"
-              :disabled="probing"
+              :disabled="probing || applyingServer"
               @click="saveAndApplyServer"
             >
               保存并应用
@@ -91,6 +92,7 @@
             <span>快捷填入：</span>
             <button
               class="tag-chip"
+              :disabled="probing || applyingServer"
               @click="serverInput = 'http://127.0.0.1:9527'"
             >
               本机测试 (127.0.0.1:9527)
@@ -98,6 +100,7 @@
             <button
               v-if="hasCustom"
               class="tag-chip"
+              :disabled="probing || applyingServer"
               @click="resetServerDefault"
             >
               恢复默认地址
@@ -112,7 +115,7 @@
           :class="{ ok: probeResult.ok, err: !probeResult.ok }"
         >
           <div class="p-title">
-            {{ probeResult.ok ? '✓ 服务器连接正常' : '✕ 连接失败' }}
+            {{ probeResult.ok ? '✓ 服务端状态接口可达' : '✕ 连接失败' }}
             <span
               v-if="probeResult.latencyMs"
               class="mono"
@@ -143,7 +146,7 @@
         <div class="s-head">
           <div>
             <h2>安全与被控设置</h2>
-            <p>管理本机无人值守验证码、被控服务开关及 Windows 原生远程桌面 (3389)</p>
+            <p>本机授权、连接状态和 Windows 原生远程桌面 (3389)</p>
           </div>
         </div>
 
@@ -151,39 +154,20 @@
           <div class="kv-row">
             <div>
               <div class="kv-title">允许远程控制本设备</div>
-              <div class="kv-desc">开启后本机保持在线心跳，支持通过网页或客户端随时发起远控</div>
+              <div class="kv-desc">仅本次应用运行；开启后当前所属账号可连接，开始远控时显示提示，退出或暂停即停止。</div>
             </div>
             <button
               class="btn"
               :class="hostInfo.agent_running ? 'btn-danger' : 'btn-primary'"
               @click="toggleHostService"
             >
-              {{ hostInfo.agent_running ? '暂停被控服务' : '启动被控服务' }}
+              {{ hostInfo.agent_running ? '暂停被控服务' : '明确开启本机被控' }}
             </button>
           </div>
 
           <div class="kv-row">
-            <div>
-              <div class="kv-title">本机固定访问验证码</div>
-              <div class="kv-desc">他人通过设备代码连接本机时需验证此密码（本人登录同账号可免密直连）</div>
-            </div>
-            <div style="display: flex; gap: 8px; align-items: center">
-              <input
-                v-model="newAccessPwd"
-                class="input mono"
-                style="width: 150px; height: 34px"
-                placeholder="输入新验证码"
-              />
-              <button
-                class="btn btn-primary btn-sm"
-                style="height: 34px"
-                @click="saveAccessPwd"
-              >
-                更新验证码
-              </button>
-            </div>
+            <div><div class="kv-title">设备访问策略</div><div class="kv-desc">仅所属账号可控制本机。跨账号访问需后续独立授权。</div></div>
           </div>
-
           <div class="kv-row">
             <div>
               <div class="kv-title">Windows 原生远程桌面 (MSTSC 3389)</div>
@@ -204,16 +188,8 @@
           </div>
 
           <div class="kv-row">
-            <div>
-              <div class="kv-title">隐私屏（黑屏防窥模式）</div>
-              <div class="kv-desc">远控办公时遮蔽本机物理显示器画面，防止他人旁观</div>
-            </div>
-            <button
-              class="btn"
-              @click="togglePrivacy"
-            >
-              {{ hostInfo.privacy_active ? '关闭隐私屏' : '测试开启隐私屏' }}
-            </button>
+            <div><div class="kv-title">隐私屏</div><div class="kv-desc">真正的系统级显示隔离尚未验收；不使用普通遮罩隐藏本机远控。</div></div>
+            <button class="btn" disabled>暂未支持</button>
           </div>
         </template>
 
@@ -279,7 +255,7 @@
             v-if="isDesktop && updateStatus"
             class="ab-row"
           >
-            <span>客户端版本 / 无感自动更新</span>
+            <span>客户端版本 / 安全更新检查</span>
             <div style="display: flex; align-items: center; gap: 10px">
               <span class="mono">v{{ updateStatus.current_version }}</span>
               <span class="badge badge-online">{{ updateStatus.message }}</span>
@@ -288,8 +264,10 @@
                 :disabled="checkingUpdate"
                 @click="triggerUpdateCheck"
               >
-                {{ checkingUpdate ? '检测中...' : '立即检查更新' }}
+                {{ checkingUpdate ? '处理中...' : '立即检查更新' }}
               </button>
+              <button v-if="updateStatus.can_download" class="btn btn-sm" :disabled="checkingUpdate" @click="downloadSignedUpdate">下载已签名安装包</button>
+              <button v-if="updateStatus.can_install" class="btn btn-sm btn-primary" :disabled="checkingUpdate" @click="installSignedUpdate">确认安装更新</button>
             </div>
           </div>
           <div class="ab-row">
@@ -316,7 +294,6 @@ import {
   getDefaultServerUrl,
   getServerBaseUrl,
   getToken,
-  getWsBaseUrl,
   hasCustomServer,
   LS_DEFAULT_PRESET,
   normalizeServerUrl,
@@ -324,6 +301,7 @@ import {
   setServerBaseUrl,
 } from '../api';
 import { desktopBridge, type HostInfo, type UpdateStatus } from '../tauri-bridge';
+import { performServerSwitch } from '../server-switch.mjs';
 
 const props = defineProps<{
   brandName: string;
@@ -341,31 +319,33 @@ const isDesktop = desktopBridge.isDesktop();
 const section = ref<'server' | 'security' | 'display' | 'about'>(props.initialSection || 'server');
 const serverInput = ref(getServerBaseUrl());
 const activeServerUrl = ref(getServerBaseUrl());
-const activeWsUrl = computed(() => getWsBaseUrl());
+const activeWsUrl = computed(() => activeServerUrl.value.replace(/^http:/,'ws:').replace(/^https:/,'wss:'));
 const hasCustom = ref(hasCustomServer());
 const probing = ref(false);
+const applyingServer = ref(false);
 const probeResult = ref<{ ok: boolean; latencyMs?: number; message: string } | null>(null);
 
 const hostInfo = ref<HostInfo | null>(null);
 const updateStatus = ref<UpdateStatus | null>(null);
 const checkingUpdate = ref(false);
 const newAccessPwd = ref('');
-const defaultPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
+const defaultPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'server_default');
 
 const presets = [
+  { key: 'server_default', title: '服务端默认策略', desc: '由全局管理员设置默认帧率、JPEG 画质及单源视频负载预算；会话中可切换。' },
   {
     key: 'office444',
-    title: '办公真彩 4:4:4 (60 FPS · 推荐)',
+    title: '办公高画质（目标 60 FPS）',
     desc: '针对代码编辑器、文档表格优化，高清晰度低延迟，文字边缘锐利不发虚',
   },
   {
     key: 'uhd4k',
-    title: '4K 原画超清 (60 FPS)',
+    title: '原始分辨率高画质（目标 60 FPS）',
     desc: '最高图像质量采样，适合设计审稿与高清大屏显示器',
   },
   {
     key: 'esports144',
-    title: '极速高刷模式 (120 / 144 FPS)',
+    title: '高刷模式（最高目标 120 FPS）',
     desc: '动态帧率拉满，降低单帧压缩耗时，鼠标跟手感最佳',
   },
   {
@@ -397,78 +377,93 @@ async function triggerUpdateCheck() {
   }
 }
 
-async function testConnection() {
+async function downloadSignedUpdate() {
+  const version = updateStatus.value?.latest_version;
+  if (!version || !updateStatus.value?.can_download || !window.confirm(`下载已签名的 v${version} 官方安装包？下载不会自动执行；安装前请结束远程会话并暂停本机被控。`)) return;
+  checkingUpdate.value = true;
+  try {
+    updateStatus.value = await desktopBridge.downloadVerifiedUpdate(version);
+    emit('toast', updateStatus.value.message);
+  } catch (e) {
+    emit('toast', String(e));
+    updateStatus.value = await desktopBridge.getUpdateStatus().catch(() => null);
+  } finally { checkingUpdate.value = false; }
+}
+
+async function installSignedUpdate(){
+  if(!updateStatus.value?.can_install||checkingUpdate.value)return;
+  checkingUpdate.value=true;
+  try{updateStatus.value=await desktopBridge.installVerifiedUpdate();emit('toast',updateStatus.value.message)}
+  catch(e){emit('toast',String(e));updateStatus.value=await desktopBridge.getUpdateStatus().catch(()=>null)}
+  finally{checkingUpdate.value=false}
+}
+
+async function probeTarget(target:string):Promise<boolean> {
   probing.value = true;
   probeResult.value = null;
   const t0 = performance.now();
   try {
-    const st = await probeServer(serverInput.value);
-    const ms = Math.max(1, Math.round(performance.now() - t0));
+    const st = await probeServer(target);
     probeResult.value = {
       ok: true,
-      latencyMs: ms,
-      message: `服务端「${st.brand_name}」v${st.version} (${st.initialized ? `已初始化 · 在线设备 ${st.online_hosts} 台` : '待初始化'})`,
+      latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+      message: `服务端「${st.brand_name}」v${st.version} (${st.initialized ? `已初始化 · 在线设备 ${st.online_hosts} 台` : '待初始化'})；仅状态接口测试，不代表登录或远控已成功`,
     };
+    return true;
   } catch (e: any) {
-    probeResult.value = {
-      ok: false,
-      message: e.message || '无法连接该服务器地址',
-    };
-  } finally {
-    probing.value = false;
-  }
+    probeResult.value = {ok:false,message:e.message || '无法连接该服务器地址'};
+    return false;
+  } finally { probing.value = false; }
 }
-
-async function saveAndApplyServer() {
-  const normalized = normalizeServerUrl(serverInput.value);
-  if (!normalized) {
-    emit('toast', '请输入有效的服务器地址');
-    return;
-  }
-  serverInput.value = normalized;
-  await testConnection();
-  setServerBaseUrl(normalized);
-  activeServerUrl.value = getServerBaseUrl();
-  hasCustom.value = hasCustomServer();
-
-  // 交由 App.vue 的 bootstrap() 统一校验并重启一次后台被控协程，避免重复重连
-  emit('toast', `服务器地址已保存为 ${activeServerUrl.value}`);
-  emit('server-saved');
+async function testConnection() {
+  if(probing.value||applyingServer.value)return;
+  await probeTarget(serverInput.value);
 }
-
-async function resetServerDefault() {
-  setServerBaseUrl('');
-  serverInput.value = getDefaultServerUrl();
-  activeServerUrl.value = getServerBaseUrl();
-  hasCustom.value = false;
-  probeResult.value = null;
-  emit('toast', '已恢复默认服务器地址');
-  emit('server-saved');
+async function applyServerAddress(normalized:string,reset:boolean){
+  if(probing.value||applyingServer.value)return;
+  if(!normalized){emit('toast','请输入有效的 HTTPS 地址（仅本机允许 HTTP）');return;}
+  applyingServer.value=true;
+  try{
+    const result=await performServerSwitch({
+      target:normalized,getCurrent:getServerBaseUrl,
+      probe:probeTarget,stop:stopHostBeforeSwitch,
+      commit:()=>setServerBaseUrl(reset?'':normalized),
+    });
+    if(result==='probe_failed'){emit('toast','连接测试失败，原地址和登录未变更');return;}
+    if(result==='changed'){emit('toast','当前设置已变化，请重新确认');return;}
+    if(result==='cancelled')return;
+    serverInput.value=getServerBaseUrl();activeServerUrl.value=getServerBaseUrl();hasCustom.value=hasCustomServer();
+    emit('toast',reset?'已恢复默认服务器地址':`服务器地址已保存为 ${activeServerUrl.value}；切换服务器后需重新登录并授权被控`);
+    emit('server-saved');
+  }catch(e){emit('toast',String(e));}
+  finally{applyingServer.value=false;}
 }
+async function saveAndApplyServer(){await applyServerAddress(normalizeServerUrl(serverInput.value),false);}
+async function stopHostBeforeSwitch(){
+  if(!isDesktop)return true;
+  const status=await desktopBridge.getLocalHostStatus().catch(()=>null);
+  if(!status){emit('toast','无法确认本机被控状态，未切换服务器');return false;}
+  if(!status.running&&!status.stopping&&!status.active_viewers)return true;
+  if(!window.confirm('切换服务器将暂停本机被控并结束现有连接，继续？'))return false;
+  try{await desktopBridge.stopHostAgent();return true;}catch(e){emit('toast',String(e));return false;}
+}
+async function resetServerDefault(){await applyServerAddress(normalizeServerUrl(getDefaultServerUrl()),true);}
 
 async function toggleHostService() {
   if (!hostInfo.value) return;
-  if (hostInfo.value.agent_running) {
-    await desktopBridge.stopHostAgent();
-    emit('toast', '已暂停本机被控服务');
-  } else {
-    await desktopBridge.startHostAgent({
-      serverUrl: getServerBaseUrl(),
-      token: getToken(),
-      accessPassword: hostInfo.value.access_password,
-    });
-    emit('toast', '已启动本机被控服务');
-  }
-  await refreshHost();
-}
-
-async function saveAccessPwd() {
-  await desktopBridge.updateAccessPassword(newAccessPwd.value.trim());
-  await refreshHost();
-  emit('toast', '本机访问验证码已更新');
+  try{
+    if (hostInfo.value.agent_running) {await desktopBridge.stopHostAgent();emit('toast','已暂停本机被控服务');}
+    else{
+      if(!getToken()){emit('toast','请先登录设备所属账号');return;}
+      if(!window.confirm('允许当前账号在本次应用运行期间控制本机？远控开始时会显示本机提示。关闭至托盘仍保持授权，可随时暂停或完全退出。'))return;
+      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true});
+      emit('toast','已授权本机被控，正在连接服务器');
+    }
+  }catch(e){emit('toast',String(e));}finally{await refreshHost();}
 }
 
 async function enableRdp() {
+  if(!window.confirm('开启 Windows 自带 RDP 服务？仅在你管理的可信内网使用，并确认系统登录密码及防火墙。'))return;
   try {
     const msg = await desktopBridge.enableWindowsRdp();
     emit('toast', msg);
@@ -476,12 +471,6 @@ async function enableRdp() {
   } catch (e: any) {
     emit('toast', e.message || '开启失败，请右键以管理员身份运行客户端');
   }
-}
-
-async function togglePrivacy() {
-  if (!hostInfo.value) return;
-  await desktopBridge.setPrivacyScreen(!hostInfo.value.privacy_active);
-  await refreshHost();
 }
 
 function selectPreset(key: string) {

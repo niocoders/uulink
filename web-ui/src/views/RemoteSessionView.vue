@@ -31,12 +31,12 @@
             class="net-tag"
             :class="transportMode === 'p2p' ? 'p2p' : 'relay'"
           >
-            {{ transportMode === 'p2p' ? 'P2P 直连' : '中继转发' }}
+            {{ transportMode === 'p2p' ? 'WebRTC' : 'WebSocket 中继' }}
           </span>
           <i>|</i>
           <span class="mono">{{ rttMs }}ms</span>
           <i>|</i>
-          <span class="mono">{{ fps }} FPS</span>
+          <span class="mono" :title="'策略上限 '+streamPolicy.max_fps+' FPS / '+streamPolicy.max_bitrate_mbps+' Mbps 单源视频'">{{ fps }} FPS</span>
           <i>|</i>
           <span class="mono">{{ canvasW }}×{{ canvasH }}</span>
         </div>
@@ -45,7 +45,7 @@
           v-if="monitors.length > 1"
           v-model.number="currentMonitor"
           class="hud-sel"
-          @change="pushQualityConfig"
+          @change="changeMonitor"
         >
           <option
             v-for="m in monitors"
@@ -61,23 +61,26 @@
           class="hud-sel"
           @change="applyPreset"
         >
-          <option value="office444">办公真彩 4:4:4</option>
-          <option value="uhd4k">4K 原画超清</option>
-          <option value="esports144">144Hz 极速高刷</option>
+          <option value="server_default">服务端默认</option>
+          <option value="office444">办公高画质</option>
+          <option value="uhd4k">原始分辨率高画质</option>
+          <option value="esports144">最高 120 FPS（目标）</option>
           <option value="eco">弱网流畅</option>
         </select>
 
         <button
           class="hud-action"
-          :class="{ on: privacyOn }"
-          @click="togglePrivacy"
+          disabled
+          title="真正的系统级显示隔离尚未支持"
         >
-          {{ privacyOn ? '隐私屏已开' : '隐私屏' }}
+          隐私屏（暂不可用）
         </button>
 
         <button
           class="hud-action"
           :class="{ on: showFiles }"
+          :disabled="androidShell"
+          :title="androidShell ? 'Android 原生文件选择和下载尚未支持' : '文件传输'"
           @click="toggleFilesDrawer"
         >
           文件传输
@@ -100,6 +103,7 @@
 
         <button
           class="hud-action mstsc"
+          :disabled="androidShell"
           @click="emit('switch-mstsc', { deviceId, password })"
         >
           转 MSTSC
@@ -107,6 +111,7 @@
 
         <button
           class="hud-action"
+          :disabled="androidShell"
           @click="toggleFullscreen"
         >
           {{ isFullscreen ? '退出全屏' : '全屏' }}
@@ -165,14 +170,17 @@
         ref="canvasRef"
         class="remote-canvas"
         tabindex="0"
-        @mousemove="onMouseMove"
-        @mousedown="onMouseDown"
-        @mouseup="onMouseUp"
+        @pointermove="onPointerMove"
+        @pointerdown="onPointerDown"
+        @pointerup="onPointerUp"
+        @pointercancel="onPointerCancel"
+        @lostpointercapture="onPointerCancel"
         @wheel.prevent="onWheel"
         @contextmenu.prevent
         @keydown.prevent="onKeyDown"
         @keyup.prevent="onKeyUp"
       ></canvas>
+      <div v-if="touchControls && touchMode==='pad' && ready" class="pad-cursor" :style="padMarker" aria-hidden="true"></div>
 
       <div
         v-if="connecting || statusText"
@@ -190,9 +198,31 @@
       </div>
     </div>
 
+    <div v-if="touchControls && ready" class="touch-toolbar" aria-label="移动端控制">
+      <button class="hud-action" @click="switchTouchMode">{{touchMode==='pad'?'触控板':'直接触控'}} ↔</button>
+      <button class="hud-action" :class="{on: touchRight}" @click="touchRight = !touchRight; dragNext=false">{{touchRight?'右键已准备':'右键'}}</button>
+      <button v-if="touchMode==='pad'" class="hud-action" :class="{on:dragNext}" @click="dragNext=!dragNext;touchRight=false">{{dragNext?'下次拖动':'拖动'}}</button>
+      <button class="hud-action" aria-label="向上滚动" @click="sendJson({type:'mouse_wheel',dx:0,dy:-120})">滚动 ↑</button>
+      <button class="hud-action" aria-label="向下滚动" @click="sendJson({type:'mouse_wheel',dx:0,dy:120})">滚动 ↓</button>
+      <button class="hud-action" @click="showMobileText = !showMobileText">文本</button>
+      <button class="hud-action" @click="showShortcuts=!showShortcuts;hudCollapsed=false">快捷键</button>
+      <button class="hud-action quit" @click="emit('close')">结束远控</button>
+      <small class="pad-hint">{{touchMode==='pad'?'滑动移动光标，轻点点击；拖动需先点按钮':'触摸屏幕位置直接操作'}}</small>
+    </div>
+    <div v-if="showMobileText && ready" class="mobile-text-panel">
+      <label for="mobile-text">输入文本并手动发送至远程剪贴板</label>
+      <textarea id="mobile-text" v-model="mobileText" maxlength="4096" rows="3" placeholder="输入文本"></textarea>
+      <div class="mobile-text-actions">
+        <button class="hud-action" @click="sendMobileText" :disabled="!mobileText">发送到剪贴板</button>
+        <button class="hud-action" @click="sendCombo(['Control','v'])">粘贴</button>
+        <button class="hud-action" @click="requestClipboard">读取远程剪贴板</button>
+        <button class="hud-action" @click="showMobileText = false; remoteText=null">关闭</button>
+      </div><template v-if="remoteText!==null"><label>远程剪贴板（仅在当前会话中显示）</label><textarea :value="remoteText" readonly rows="3"></textarea><button class="hud-action" @click="copyRemoteText">复制到本机</button></template><small>发送后，请确认远程文本输入位置，再点击粘贴。请勿在此输入不应共享的信息。</small>
+    </div>
+
     <!-- 远程文件传输抽屉 -->
     <aside
-      v-if="showFiles"
+      v-if="showFiles && !androidShell"
       class="file-drawer"
     >
       <div class="fd-head">
@@ -244,7 +274,7 @@
           v-if="!fileItems.length"
           class="fd-empty"
         >
-          点击「前往」读取被控电脑桌面与磁盘文件
+          点击「前往」读取被控端 UULink Transfers 共享目录（25 MiB 上限）
         </div>
       </div>
     </aside>
@@ -253,7 +283,8 @@
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { getToken, getWsBaseUrl, LS_DEFAULT_PRESET } from '../api';
+import { apiRequest, getWsBaseUrl, LS_DEFAULT_PRESET } from '../api';
+import {fittedRect,normalizedPoint,cursorDelta,startPad,stepPad,shouldTap,type PadGesture} from '../touch-controller.mjs';
 
 const props = defineProps<{
   deviceId: string;
@@ -288,11 +319,16 @@ const hudCollapsed = ref(false);
 const showShortcuts = ref(false);
 const showFiles = ref(Boolean(props.openFiles));
 const isFullscreen = ref(false);
-const privacyOn = ref(false);
 
 const monitors = ref<MonitorItem[]>([]);
 const currentMonitor = ref(0);
-const qualityPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'office444');
+const qualityPreset = ref(localStorage.getItem(LS_DEFAULT_PRESET) || 'server_default');
+const streamPolicy = ref({default_fps:60,default_quality:82,max_fps:120,max_quality:96,max_bitrate_mbps:50});
+function applyStreamPolicy(raw:any){
+  if(!raw||!Number.isFinite(raw.max_fps)||!Number.isFinite(raw.max_quality)||!Number.isFinite(raw.max_bitrate_mbps))return;
+  const mf=Math.min(120,Math.max(10,Number(raw.max_fps))),mq=Math.min(96,Math.max(35,Number(raw.max_quality)));
+  streamPolicy.value={default_fps:Math.min(mf,Math.max(10,Number(raw.default_fps)||60)),default_quality:Math.min(mq,Math.max(35,Number(raw.default_quality)||82)),max_fps:mf,max_quality:mq,max_bitrate_mbps:Math.min(500,Math.max(1,Number(raw.max_bitrate_mbps)))};
+}
 const rttMs = ref(0);
 const fps = ref(0);
 const canvasW = ref(1920);
@@ -307,13 +343,30 @@ let pc: RTCPeerConnection | null = null;
 let ctrlDc: RTCDataChannel | null = null;
 let framesDc: RTCDataChannel | null = null;
 let pendingIce: RTCIceCandidateInit[] = [];
-const frameBuckets = new Map<number, { total: number; received: number; parts: Uint8Array[] }>();
+const frameBuckets = new Map<number, { total: number; received: number; parts: Uint8Array[]; started: number; bytes: number }>();
+let lastP2pFrame: number | null = null;
+let lastP2pAt = 0;
+function newerFrame(a:number,b:number){const diff=(a-b)>>>0;return diff!==0 && diff<0x80000000;}
 
 let pingTimer: number | undefined;
 let fpsCounter = 0;
 let fpsTimer: number | undefined;
 let lastMoveTs = 0;
 let rendering = false;
+let pendingFrame: Blob | null = null;
+let disposed = false;
+let terminalReason='';
+const ready=computed(()=>!connecting.value&&!statusText.value&&!terminalReason);
+const androidShell=navigator.userAgent.includes('UULinkAndroidController/');
+const touchControls = ref(window.matchMedia('(pointer: coarse)').matches || navigator.maxTouchPoints > 0);
+const touchRight = ref(false), showMobileText = ref(false), mobileText = ref('');
+const remoteText=ref<string|null>(null);let clipboardPending=false;
+const touchMode=ref<'pad'|'direct'>('pad'),dragNext=ref(false);
+const padCursor=ref({x:.5,y:.5}),padMarker=ref({left:'50%',top:'50%'});
+let padGesture:{id:number;monitor:number;gesture:PadGesture}|null=null;
+let resizeObserver:ResizeObserver|null=null;
+let activePointer: { id: number; button: string; x: number; y: number; monitor: number } | null = null;
+const pressedKeys = new Map<string, {key:string;code:string}>();
 
 const rttColor = computed(() => {
   if (rttMs.value <= 0) return '#94a3b8';
@@ -329,17 +382,12 @@ function sendWs(obj: Record<string, unknown>) {
 }
 
 function sendJson(obj: Record<string, unknown>) {
-  const t = String(obj.type || '');
-  // 键鼠与高频控制优先走 P2P UDP DataChannel，其它信令/心跳走 WebSocket
-  const isRealtimeInput =
-    t.startsWith('mouse_') || t.startsWith('key_') || t === 'stream_config';
-  if (isRealtimeInput && ctrlDc && ctrlDc.readyState === 'open') {
-    try {
-      ctrlDc.send(JSON.stringify(obj));
-      return;
-    } catch {
-      // fall back to WebSocket
-    }
+  const t=String(obj.type||'');
+  // Ordered keys/clicks/wheel and drag movements share the reliable WS queue.
+  // Only free cursor motion uses direct P2P; never switch a key pair between transports.
+  if(t==='mouse_move' && !activePointer && ctrlDc?.readyState==='open'){
+    if(ctrlDc.bufferedAmount>32*1024)return;
+    try{ctrlDc.send(JSON.stringify(obj));return;}catch{}
   }
   sendWs(obj);
 }
@@ -350,27 +398,38 @@ function handleP2pFrameChunk(buf: ArrayBuffer) {
   const frameId = dv.getUint32(0, false);
   const chunkIdx = dv.getUint16(4, false);
   const totalChunks = dv.getUint16(6, false);
-  if (totalChunks === 0 || chunkIdx >= totalChunks) return;
+  if (totalChunks === 0 || totalChunks > 1100 || chunkIdx >= totalChunks || buf.byteLength > 15008) return;
 
+  // Reject late frames after a newer frame was completed; wrap-safe uint32 comparison.
+  if(lastP2pFrame!==null && !newerFrame(frameId,lastP2pFrame))return;
+  const now=performance.now();
+  for(const [id,b] of frameBuckets)if(now-b.started>750)frameBuckets.delete(id);
   let bucket = frameBuckets.get(frameId);
   if (!bucket) {
-    if (frameBuckets.size > 6) {
+    if (frameBuckets.size >= 6) {
       const oldest = frameBuckets.keys().next().value;
       if (oldest !== undefined) frameBuckets.delete(oldest);
     }
     bucket = {
       total: totalChunks,
       received: 0,
+      started: now,
+      bytes: 0,
       parts: new Array<Uint8Array>(totalChunks),
     };
     frameBuckets.set(frameId, bucket);
   }
+  if(bucket.total!==totalChunks){frameBuckets.delete(frameId);return;}
   if (!bucket.parts[chunkIdx]) {
+    bucket.bytes+=buf.byteLength-8;
+    if(bucket.bytes>16*1024*1024){frameBuckets.delete(frameId);return;}
     bucket.parts[chunkIdx] = new Uint8Array(buf, 8);
     bucket.received += 1;
   }
   if (bucket.received === bucket.total) {
     frameBuckets.delete(frameId);
+    lastP2pFrame=frameId;lastP2pAt=performance.now();transportMode.value="p2p";
+    for(const id of frameBuckets.keys())if(!newerFrame(id,frameId))frameBuckets.delete(id);
     renderFrame(new Blob(bucket.parts as BlobPart[], { type: 'image/jpeg' }));
   }
 }
@@ -378,6 +437,7 @@ function handleP2pFrameChunk(buf: ArrayBuffer) {
 function closeP2p() {
   transportMode.value = 'relay';
   frameBuckets.clear();
+  lastP2pFrame=null;lastP2pAt=0;
   pendingIce = [];
   if (ctrlDc) {
     try { ctrlDc.close(); } catch {}
@@ -428,11 +488,10 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
     };
 
     ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
-    framesDc = pc.createDataChannel('frames', { ordered: true });
+    framesDc = pc.createDataChannel('frames', { ordered: false, maxRetransmits: 0 });
     framesDc.binaryType = 'arraybuffer';
     framesDc.onopen = () => {
-      transportMode.value = 'p2p';
-      emit('toast', '已自动建立 P2P 点对点直连（0 服务器带宽消耗）');
+      emit('toast', '已建立 WebRTC 连接；实际直连或 TURN 以网络统计为准');
     };
     framesDc.onclose = () => {
       transportMode.value = 'relay';
@@ -457,15 +516,55 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
   }
 }
 
-function getNormCoords(e: MouseEvent) {
-  const canvas = canvasRef.value;
-  if (!canvas) return { x: 0, y: 0 };
-  const rect = canvas.getBoundingClientRect();
-  const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-  const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
-  return { x, y };
+function imageRect(){
+  const canvas=canvasRef.value;if(!canvas)return null;
+  return fittedRect(canvas.getBoundingClientRect(),canvas.width,canvas.height);
 }
-
+function getNormCoords(e: MouseEvent) {
+  const rect=imageRect();return rect?normalizedPoint(rect,e.clientX,e.clientY):{x:0,y:0};
+}
+function updatePadMarker(){
+  const rect=imageRect();if(rect)padMarker.value={left:(rect.left+rect.width*padCursor.value.x)+'px',top:(rect.top+rect.height*padCursor.value.y)+'px'};
+}
+function resetPadCursor(){padCursor.value={x:.5,y:.5};updatePadMarker();}
+function sendPadMove(){
+  if(!padGesture)return;
+  sendWs({type:'mouse_move',...padCursor.value,monitor:padGesture.monitor});
+}
+function startPadPointer(e:PointerEvent){
+  const rect=imageRect();if(!rect)return;
+  if(e.clientX<rect.left||e.clientX>rect.left+rect.width||e.clientY<rect.top||e.clientY>rect.top+rect.height)return;
+  const dragging=dragNext.value;dragNext.value=false;
+  padGesture={id:e.pointerId,monitor:currentMonitor.value,gesture:startPad(e.clientX,e.clientY,performance.now(),dragging)};
+  if(dragging)sendWs({type:'mouse_down',...padCursor.value,button:'left',monitor:padGesture.monitor});
+  try{canvasRef.value?.setPointerCapture(e.pointerId)}catch{}
+}
+function movePadPointer(e:PointerEvent,force=false){
+  if(!padGesture||padGesture.id!==e.pointerId)return;
+  const rect=imageRect();if(!rect)return;
+  const step=stepPad(padGesture.gesture,e.clientX,e.clientY);padGesture.gesture=step.gesture;
+  if(step.dx||step.dy){
+    padCursor.value=cursorDelta(padCursor.value,step.dx,step.dy,rect.width,rect.height);updatePadMarker();
+  }
+  const now=performance.now();
+  if(force||((step.dx||step.dy)&&now-lastMoveTs>=12)){lastMoveTs=now;sendPadMove();}
+}
+function releasePadPointer(e?:PointerEvent,cancelled=true){
+  const p=padGesture;if(!p||(e&&p.id!==e.pointerId))return;
+  if(e&&!cancelled)movePadPointer(e,true);
+  padGesture=null;
+  if(p.gesture.dragging)sendWs({type:'mouse_up',...padCursor.value,button:'left',monitor:p.monitor});
+  else if(shouldTap(p.gesture,performance.now(),cancelled)){
+    const button=touchRight.value?'right':'left';touchRight.value=false;
+    sendWs({type:'mouse_down',...padCursor.value,button,monitor:p.monitor});
+    sendWs({type:'mouse_up',...padCursor.value,button,monitor:p.monitor});
+  }
+  try{if(canvasRef.value?.hasPointerCapture(p.id))canvasRef.value.releasePointerCapture(p.id)}catch{}
+}
+function switchTouchMode(){
+  releaseInputs();dragNext.value=false;touchRight.value=false;touchMode.value=touchMode.value==='pad'?'direct':'pad';resetPadCursor();
+}
+function changeMonitor(){releaseInputs();dragNext.value=false;touchRight.value=false;resetPadCursor();pushQualityConfig();}
 function onMouseMove(e: MouseEvent) {
   const now = performance.now();
   if (now - lastMoveTs < 12) return;
@@ -480,27 +579,67 @@ function mapButton(btn: number): string {
   return 'left';
 }
 
-function onMouseDown(e: MouseEvent) {
-  canvasRef.value?.focus();
-  const { x, y } = getNormCoords(e);
-  sendJson({ type: 'mouse_down', x, y, button: mapButton(e.button), monitor: currentMonitor.value });
+function onPointerDown(e: PointerEvent) {
+  if (!ready.value) return;
+  if(!e.isPrimary){releaseInputs();return;}
+  if(activePointer||padGesture)return;
+  if(e.pointerType==='touch'&&touchMode.value==='pad'){e.preventDefault();startPadPointer(e);return;}
+  if (e.pointerType !== 'mouse') e.preventDefault();
+  else canvasRef.value?.focus();
+  const rect=imageRect();if(rect&&(e.clientX<rect.left||e.clientX>rect.left+rect.width||e.clientY<rect.top||e.clientY>rect.top+rect.height))return;
+  const {x,y}=getNormCoords(e);
+  const button=e.pointerType === 'touch' && touchRight.value ? 'right' : mapButton(e.button);
+  if (e.pointerType === 'touch') touchRight.value=false;
+  activePointer={id:e.pointerId,button,x,y,monitor:currentMonitor.value};
+  try{canvasRef.value?.setPointerCapture(e.pointerId)}catch{}
+  sendJson({type:'mouse_down',x,y,button,monitor:currentMonitor.value});
 }
-
-function onMouseUp(e: MouseEvent) {
-  const { x, y } = getNormCoords(e);
-  sendJson({ type: 'mouse_up', x, y, button: mapButton(e.button), monitor: currentMonitor.value });
+function onPointerMove(e: PointerEvent) {
+  if (!ready.value) return;
+  if(padGesture){e.preventDefault();movePadPointer(e);return;}
+  if (activePointer) {
+    if(activePointer.id!==e.pointerId)return;
+    const {x,y}=getNormCoords(e);activePointer.x=x;activePointer.y=y;
+    if(e.pointerType!=='mouse')e.preventDefault();
+    onMouseMove(e);
+  } else if(e.pointerType==='mouse') onMouseMove(e);
 }
-
+function releasePointer(e?: PointerEvent) {
+  const p=activePointer;
+  if(!p || (e && e.pointerId!==p.id))return;
+  activePointer=null;
+  const coords=e && e.type==='pointerup' ? getNormCoords(e) : p;
+  sendJson({type:'mouse_up',x:coords.x,y:coords.y,button:p.button,monitor:p.monitor});
+  try{if(canvasRef.value?.hasPointerCapture(p.id))canvasRef.value.releasePointerCapture(p.id)}catch{}
+}
+function onPointerUp(e:PointerEvent){if(e.pointerType!=='mouse')e.preventDefault();if(padGesture)releasePadPointer(e,false);else releasePointer(e)}
+function onPointerCancel(e:PointerEvent){releasePadPointer(e,true);releasePointer(e)}
+function releaseInputs(){
+  releasePadPointer();releasePointer();
+  for(const v of pressedKeys.values())sendJson({type:'key_up',...v});
+  pressedKeys.clear();
+}
+function sendMobileText(){
+  if(!mobileText.value || !ready.value)return;
+  sendJson({type:'clipboard_set',text:mobileText.value});
+  mobileText.value='';
+  emit('toast','已请求写入远程剪贴板；请确认目标输入位置后粘贴');
+}
 function onWheel(e: WheelEvent) {
   sendJson({ type: 'mouse_wheel', dx: Math.round(e.deltaX), dy: Math.round(e.deltaY) });
 }
 
 function onKeyDown(e: KeyboardEvent) {
+  if (!ready.value || e.repeat) return;
+  pressedKeys.set(e.code || e.key, {key:e.key,code:e.code});
   sendJson({ type: 'key_down', key: e.key, code: e.code });
 }
 
 function onKeyUp(e: KeyboardEvent) {
-  sendJson({ type: 'key_up', key: e.key, code: e.code });
+  const pressed=pressedKeys.get(e.code || e.key);
+  if(!pressed)return;
+  pressedKeys.delete(e.code||e.key);
+  sendJson({type:'key_up',...pressed});
 }
 
 function sendCombo(keys: string[]) {
@@ -515,44 +654,50 @@ function applyPreset() {
 
 function pushQualityConfig() {
   const map: Record<string, { fps: number; quality: number; scale: number }> = {
+    server_default: { fps: streamPolicy.value.default_fps, quality: streamPolicy.value.default_quality, scale: 1.0 },
     office444: { fps: 60, quality: 88, scale: 1.0 },
     uhd4k: { fps: 60, quality: 95, scale: 1.0 },
     esports144: { fps: 120, quality: 78, scale: 1.0 },
     eco: { fps: 30, quality: 55, scale: 0.75 },
   };
-  const cfg = map[qualityPreset.value] || map.office444;
+  const cfg = map[qualityPreset.value] || map.server_default;
   sendJson({
     type: 'stream_config',
     monitor: currentMonitor.value,
-    fps: cfg.fps,
-    quality: cfg.quality,
+    fps: Math.min(cfg.fps,streamPolicy.value.max_fps),
+    quality: Math.min(cfg.quality,streamPolicy.value.max_quality),
     scale: cfg.scale,
   });
 }
 
-function togglePrivacy() {
-  privacyOn.value = !privacyOn.value;
-  sendJson({ type: 'privacy_screen', enabled: privacyOn.value });
-  emit('toast', privacyOn.value ? '已开启被控端隐私屏' : '已关闭被控端隐私屏');
+function requestClipboard(){
+  if(!ready.value)return;
+  clipboardPending=true;remoteText.value=null;showMobileText.value=true;sendWs({type:'clipboard_get'});
 }
-
+async function copyRemoteText(){
+  if(remoteText.value===null)return;
+  try{await navigator.clipboard.writeText(remoteText.value);emit('toast','已复制到本机剪贴板')}
+  catch{emit('toast','本机剪贴板不可用，请长按文本手动复制')}
+}
 async function syncClipboard() {
+  if(!ready.value)return;
+  if(touchControls.value){showMobileText.value=true;return;}
   try {
     const text = await navigator.clipboard.readText();
     if (text) {
       sendJson({ type: 'clipboard_set', text });
-      emit('toast', '本地剪贴板已同步到远程主机');
+      emit('toast', '已请求写入远程剪贴板');
     } else {
-      sendJson({ type: 'clipboard_get' });
+      requestClipboard();
     }
   } catch {
-    sendJson({ type: 'clipboard_get' });
+    requestClipboard();
   }
 }
 
 function toggleFilesDrawer() {
   showFiles.value = !showFiles.value;
-  if (showFiles.value) {
+  if (showFiles.value && !androidShell) {
     requestFileList(remoteDir.value);
   }
 }
@@ -571,6 +716,11 @@ function handleUploadFile(e: Event) {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
   if (!file) return;
+  if (file.size > 25 * 1024 * 1024) {
+    emit('toast', '单文件上限 25 MiB，目前仅支持 UULink Transfers 共享目录');
+    input.value = '';
+    return;
+  }
   const reader = new FileReader();
   reader.onload = () => {
     const b64 = String(reader.result || '').split(',')[1] || '';
@@ -605,17 +755,20 @@ function toggleFullscreen() {
 }
 
 async function renderFrame(blob: Blob) {
-  if (rendering) return;
+  if (disposed || terminalReason) return;
+  if (blob.size > 16 * 1024 * 1024) return;
+  if (rendering) { pendingFrame = blob; return; }
   rendering = true;
   try {
     const bmp = await createImageBitmap(blob);
     const canvas = canvasRef.value;
-    if (canvas) {
+    if (canvas && !disposed && !terminalReason) {
       if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
         canvas.width = bmp.width;
         canvas.height = bmp.height;
         canvasW.value = bmp.width;
         canvasH.value = bmp.height;
+        requestAnimationFrame(updatePadMarker);
       }
       const ctx = canvas.getContext('2d');
       ctx?.drawImage(bmp, 0, 0);
@@ -628,16 +781,25 @@ async function renderFrame(blob: Blob) {
     // skip corrupt frame
   } finally {
     rendering = false;
+    const latest = pendingFrame;
+    pendingFrame = null;
+    if (latest && !disposed) void renderFrame(latest);
   }
 }
 
-onMounted(() => {
-  const qs = new URLSearchParams();
-  const tok = getToken();
-  if (tok) qs.set('token', tok);
-  if (props.password) qs.set('password', props.password);
-
-  const url = `${getWsBaseUrl()}/ws/control/${encodeURIComponent(props.deviceId)}?${qs.toString()}`;
+function onVisibilityChange(){if(document.hidden){releaseInputs();if(touchControls.value){emit('toast','移动端离开前台，已结束远控');emit('close')}}}
+onMounted(async () => {
+  window.addEventListener('blur',releaseInputs);
+  document.addEventListener('visibilitychange',onVisibilityChange);
+  if(canvasRef.value&&typeof ResizeObserver!=='undefined'){resizeObserver=new ResizeObserver(updatePadMarker);resizeObserver.observe(canvasRef.value);}
+  window.addEventListener('resize',updatePadMarker);
+  let ticket:string;
+  try{
+    const result=await apiRequest<{ticket:string}>(`/api/devices/${encodeURIComponent(props.deviceId)}/control-ticket`,{method:'POST'});
+    ticket=result.ticket;if(!ticket)throw new Error('连接票据未签发');
+  }catch(e:any){connecting.value=false;statusText.value=e?.message||'无法取得远控连接票据';return;}
+  if(disposed)return;
+  const url=`${getWsBaseUrl()}/ws/control/${encodeURIComponent(props.deviceId)}?ticket=${encodeURIComponent(ticket)}`;
   ws = new WebSocket(url);
   ws.binaryType = 'blob';
 
@@ -652,7 +814,11 @@ onMounted(() => {
   };
 
   ws.onmessage = (ev) => {
+    if(disposed||terminalReason)return;
     if (ev.data instanceof Blob) {
+      // Mixed transport hosts may send duplicate relay frames. Fall back if P2P stops delivering.
+      if(lastP2pAt>0 && performance.now()-lastP2pAt<1500)return;
+      transportMode.value="relay";
       renderFrame(ev.data);
       return;
     }
@@ -660,12 +826,15 @@ onMounted(() => {
       const msg = JSON.parse(String(ev.data));
       if (msg.type === 'pong') {
         rttMs.value = Math.max(1, Date.now() - Number(msg.ts || Date.now()));
+      } else if (msg.type === 'stream_policy') {
+        applyStreamPolicy(msg.policy);pushQualityConfig();
       } else if (msg.type === 'session_ready') {
+        applyStreamPolicy(msg.stream_policy);
         monitors.value = msg.monitors || [];
         statusText.value = '握手成功，正在加载远程桌面画面...';
         pushQualityConfig();
         startP2pHandshake(msg.ice_servers || []);
-        if (props.openFiles) requestFileList('.');
+        if (props.openFiles && !androidShell) requestFileList('.');
       } else if (msg.type === 'p2p_answer' && msg.sdp && pc) {
         pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
           .then(async () => {
@@ -703,25 +872,41 @@ onMounted(() => {
         } else {
           emit('toast', `下载失败: ${msg.error || '未知错误'}`);
         }
-      } else if (msg.type === 'clipboard_data' && msg.text) {
-        navigator.clipboard?.writeText(msg.text).catch(() => {});
-        emit('toast', '已获取远程主机剪贴板');
+      } else if (msg.type === 'clipboard_data' && clipboardPending) {
+        clipboardPending=false;remoteText.value=String(msg.text||'').slice(0,65536);showMobileText.value=true;
+        emit('toast',remoteText.value?'已读取远程剪贴板，确认后可复制':'远程剪贴板为空');
       } else if (msg.type === 'error' || msg.type === 'host_offline') {
-        statusText.value = msg.message || '远程设备已离线';
-        connecting.value = true;
+        terminalReason=msg.message || '远程设备已离线';statusText.value=terminalReason;connecting.value=true;
+        releaseInputs();closeP2p();ws?.close();
       }
     } catch {
       // ignore
     }
   };
 
+  ws.onclose = () => {
+    releaseInputs();
+    closeP2p();
+    if (pingTimer) clearInterval(pingTimer);
+    if (fpsTimer) clearInterval(fpsTimer);
+    if (!disposed) {
+      terminalReason=terminalReason||'连接已断开，请关闭会话后重新连接';statusText.value=terminalReason;
+      connecting.value = true;
+    }
+  };
   ws.onerror = () => {
-    statusText.value = '无法连接服务器，请检查「设置 - 服务器设置」';
+    terminalReason='无法连接服务器，请检查「设置 - 服务器设置」';statusText.value=terminalReason;
     connecting.value = true;
   };
 });
 
 onUnmounted(() => {
+  releaseInputs();
+  window.removeEventListener('blur',releaseInputs);
+  document.removeEventListener('visibilitychange',onVisibilityChange);
+  window.removeEventListener('resize',updatePadMarker);resizeObserver?.disconnect();remoteText.value=null;mobileText.value='';clipboardPending=false;
+  disposed = true;
+  pendingFrame = null;
   if (pingTimer) clearInterval(pingTimer);
   if (fpsTimer) clearInterval(fpsTimer);
   closeP2p();
@@ -854,6 +1039,8 @@ onUnmounted(() => {
   overflow: hidden;
 }
 .remote-canvas {
+  touch-action: none;
+  user-select: none;
   max-width: 100%;
   max-height: 100%;
   object-fit: contain;
@@ -949,4 +1136,11 @@ onUnmounted(() => {
   color: var(--text-3);
   font-size: 12px;
 }
+ .touch-toolbar{display:flex;gap:6px;position:relative;flex-shrink:0;z-index:1610;margin:4px 8px max(4px,env(safe-area-inset-bottom));justify-content:center;flex-wrap:wrap;padding:8px;border-radius:15px;background:#111927e8;border:1px solid #566579}
+.pad-hint{width:100%;text-align:center;color:#b8c8d8;font-size:11px}
+.pad-cursor{position:fixed;z-index:1550;pointer-events:none;transform:translate(-50%,-50%);width:18px;height:18px;border:2px solid #fff;border-radius:50%;box-shadow:0 0 0 2px #00a97a,0 2px 8px #000;background:#00a97a66}
+.touch-toolbar .hud-action,.mobile-text-actions .hud-action{min-height:42px;font-size:13px;border-radius:10px}
+.mobile-text-panel{position:fixed;z-index:1620;bottom:110px;left:12px;right:12px;max-width:520px;max-height:55dvh;overflow-y:auto;margin:auto;background:#172232;color:#fff;padding:14px;border:1px solid #617085;border-radius:15px;display:flex;flex-direction:column;gap:9px}
+.mobile-text-panel textarea{font:inherit;resize:vertical;min-height:78px;padding:10px;border-radius:10px}.mobile-text-actions{display:flex;gap:7px;flex-wrap:wrap}.mobile-text-panel small{color:#c7d1df}
+@media(max-width:850px),(pointer:coarse){.hud-wrap{left:8px;right:8px;transform:none;align-items:stretch;top:max(8px,env(safe-area-inset-top))}.hud-bar,.shortcut-bar{width:100%;max-width:100%;overflow-x:auto;flex-wrap:nowrap;border-radius:14px;white-space:nowrap;scrollbar-width:thin}.hud-action,.hud-sel{flex-shrink:0;min-height:36px}.hud-stat{flex-shrink:0}.hud-mini{align-self:center}.stage{padding:52px 0 0;min-height:0;box-sizing:border-box}.file-drawer{max-width:100vw!important;width:min(440px,100vw)!important}}
 </style>
