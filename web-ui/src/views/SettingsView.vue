@@ -68,19 +68,20 @@
               v-model="serverInput"
               class="input mono"
               style="font-size: 14px"
-              placeholder="例如：http://123.45.67.89:9527 或 https://desk.example.com"
+              placeholder="例如：http://127.0.0.1:9527 或 https://desk.example.com"
+              :disabled="probing || applyingServer"
               @keyup.enter="saveAndApplyServer"
             />
             <button
               class="btn"
-              :disabled="probing"
+              :disabled="probing || applyingServer"
               @click="testConnection"
             >
               {{ probing ? '测速中...' : '测试连接' }}
             </button>
             <button
               class="btn btn-primary"
-              :disabled="probing"
+              :disabled="probing || applyingServer"
               @click="saveAndApplyServer"
             >
               保存并应用
@@ -91,6 +92,7 @@
             <span>快捷填入：</span>
             <button
               class="tag-chip"
+              :disabled="probing || applyingServer"
               @click="serverInput = 'http://127.0.0.1:9527'"
             >
               本机测试 (127.0.0.1:9527)
@@ -98,6 +100,7 @@
             <button
               v-if="hasCustom"
               class="tag-chip"
+              :disabled="probing || applyingServer"
               @click="resetServerDefault"
             >
               恢复默认地址
@@ -112,7 +115,7 @@
           :class="{ ok: probeResult.ok, err: !probeResult.ok }"
         >
           <div class="p-title">
-            {{ probeResult.ok ? '✓ 服务器连接正常' : '✕ 连接失败' }}
+            {{ probeResult.ok ? '✓ 服务端状态接口可达' : '✕ 连接失败' }}
             <span
               v-if="probeResult.latencyMs"
               class="mono"
@@ -291,7 +294,6 @@ import {
   getDefaultServerUrl,
   getServerBaseUrl,
   getToken,
-  getWsBaseUrl,
   hasCustomServer,
   LS_DEFAULT_PRESET,
   normalizeServerUrl,
@@ -299,6 +301,7 @@ import {
   setServerBaseUrl,
 } from '../api';
 import { desktopBridge, type HostInfo, type UpdateStatus } from '../tauri-bridge';
+import { performServerSwitch } from '../server-switch.mjs';
 
 const props = defineProps<{
   brandName: string;
@@ -316,9 +319,10 @@ const isDesktop = desktopBridge.isDesktop();
 const section = ref<'server' | 'security' | 'display' | 'about'>(props.initialSection || 'server');
 const serverInput = ref(getServerBaseUrl());
 const activeServerUrl = ref(getServerBaseUrl());
-const activeWsUrl = computed(() => getWsBaseUrl());
+const activeWsUrl = computed(() => activeServerUrl.value.replace(/^http:/,'ws:').replace(/^https:/,'wss:'));
 const hasCustom = ref(hasCustomServer());
 const probing = ref(false);
+const applyingServer = ref(false);
 const probeResult = ref<{ ok: boolean; latencyMs?: number; message: string } | null>(null);
 
 const hostInfo = ref<HostInfo | null>(null);
@@ -394,62 +398,56 @@ async function installSignedUpdate(){
   finally{checkingUpdate.value=false}
 }
 
-async function testConnection() {
+async function probeTarget(target:string):Promise<boolean> {
   probing.value = true;
   probeResult.value = null;
   const t0 = performance.now();
   try {
-    const st = await probeServer(serverInput.value);
-    const ms = Math.max(1, Math.round(performance.now() - t0));
+    const st = await probeServer(target);
     probeResult.value = {
       ok: true,
-      latencyMs: ms,
-      message: `服务端「${st.brand_name}」v${st.version} (${st.initialized ? `已初始化 · 在线设备 ${st.online_hosts} 台` : '待初始化'})`,
+      latencyMs: Math.max(1, Math.round(performance.now() - t0)),
+      message: `服务端「${st.brand_name}」v${st.version} (${st.initialized ? `已初始化 · 在线设备 ${st.online_hosts} 台` : '待初始化'})；仅状态接口测试，不代表登录或远控已成功`,
     };
+    return true;
   } catch (e: any) {
-    probeResult.value = {
-      ok: false,
-      message: e.message || '无法连接该服务器地址',
-    };
-  } finally {
-    probing.value = false;
-  }
+    probeResult.value = {ok:false,message:e.message || '无法连接该服务器地址'};
+    return false;
+  } finally { probing.value = false; }
 }
-
-async function saveAndApplyServer() {
-  const normalized = normalizeServerUrl(serverInput.value);
-  if (!normalized) {
-    emit('toast', '请输入有效的服务器地址');
-    return;
-  }
-  if (normalized!==getServerBaseUrl() && !(await stopHostBeforeSwitch())) return;
-  serverInput.value = normalized;
-  await testConnection();
-  setServerBaseUrl(normalized);
-  activeServerUrl.value = getServerBaseUrl();
-  hasCustom.value = hasCustomServer();
-
-  emit('toast', `服务器地址已保存为 ${activeServerUrl.value}；切换服务器后需重新登录并授权被控`);
-  emit('server-saved');
+async function testConnection() {
+  if(probing.value||applyingServer.value)return;
+  await probeTarget(serverInput.value);
 }
-
+async function applyServerAddress(normalized:string,reset:boolean){
+  if(probing.value||applyingServer.value)return;
+  if(!normalized){emit('toast','请输入有效的 HTTPS 地址（仅本机允许 HTTP）');return;}
+  applyingServer.value=true;
+  try{
+    const result=await performServerSwitch({
+      target:normalized,getCurrent:getServerBaseUrl,
+      probe:probeTarget,stop:stopHostBeforeSwitch,
+      commit:()=>setServerBaseUrl(reset?'':normalized),
+    });
+    if(result==='probe_failed'){emit('toast','连接测试失败，原地址和登录未变更');return;}
+    if(result==='changed'){emit('toast','当前设置已变化，请重新确认');return;}
+    if(result==='cancelled')return;
+    serverInput.value=getServerBaseUrl();activeServerUrl.value=getServerBaseUrl();hasCustom.value=hasCustomServer();
+    emit('toast',reset?'已恢复默认服务器地址':`服务器地址已保存为 ${activeServerUrl.value}；切换服务器后需重新登录并授权被控`);
+    emit('server-saved');
+  }catch(e){emit('toast',String(e));}
+  finally{applyingServer.value=false;}
+}
+async function saveAndApplyServer(){await applyServerAddress(normalizeServerUrl(serverInput.value),false);}
 async function stopHostBeforeSwitch(){
   if(!isDesktop)return true;
   const status=await desktopBridge.getLocalHostStatus().catch(()=>null);
-  if(!status?.running)return true;
+  if(!status){emit('toast','无法确认本机被控状态，未切换服务器');return false;}
+  if(!status.running&&!status.stopping&&!status.active_viewers)return true;
   if(!window.confirm('切换服务器将暂停本机被控并结束现有连接，继续？'))return false;
   try{await desktopBridge.stopHostAgent();return true;}catch(e){emit('toast',String(e));return false;}
 }
-async function resetServerDefault() {
-  if(getServerBaseUrl()!==getDefaultServerUrl()&&!(await stopHostBeforeSwitch()))return;
-  setServerBaseUrl('');
-  serverInput.value = getDefaultServerUrl();
-  activeServerUrl.value = getServerBaseUrl();
-  hasCustom.value = false;
-  probeResult.value = null;
-  emit('toast', '已恢复默认服务器地址');
-  emit('server-saved');
-}
+async function resetServerDefault(){await applyServerAddress(normalizeServerUrl(getDefaultServerUrl()),true);}
 
 async function toggleHostService() {
   if (!hostInfo.value) return;

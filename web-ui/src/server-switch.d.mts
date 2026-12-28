@@ -1,0 +1,1 @@
+export function performServerSwitch(options:{target:string;getCurrent:()=>string;probe:(target:string)=>Promise<boolean>;stop:()=>Promise<boolean>;commit:()=>void}):Promise<'probe_failed'|'changed'|'cancelled'|'saved'>;
