@@ -114,11 +114,24 @@
       </div>
     </header>
 
-    <div v-if="isDesktop && localHost?.running" class="host-visible" :class="{active:localHost.active_viewers>0}" role="status">
-      <span><strong>{{localHost.stopping?'正在暂停被控':localHost.active_viewers>0?'本机正在被远程控制':localHost.connected?'本机已允许所属账号控制':'被控已开启，正在连接服务器'}}</strong>
+    <div v-if="isDesktop && (localHost?.running || !needSetupWizard)" class="host-visible"
+      :class="{active:(localHost?.active_viewers??0)>0,'host-idle':!localHost?.running,'host-reminder':hostReminderPending && !localHost?.running}" role="status">
+      <span v-if="localHost?.running"><strong>{{localHost.stopping?'正在暂停被控':localHost.active_viewers>0?'本机正在被远程控制':localHost.connected?'本机已允许所属账号控制':'被控已开启，正在连接服务器'}}</strong>
         <span v-if="localHost.active_viewers>0"> · {{localHost.active_viewers}} 个会话</span>
       </span>
-      <button class="btn btn-sm" :disabled="localHost.stopping" @click="pauseLocalHost">暂停被控 / 结束连接</button>
+      <span v-else class="host-copy">
+        <strong>{{ !localHost ? '本机被控状态读取中' : localHost.stopping ? '正在暂停本机被控' : '本机被控已暂停' }}</strong>
+        <small v-if="hostReminderPending && currentUser">登录后待命提醒：确认后本次运行期间允许所属账号远控。</small>
+        <small v-else-if="currentUser">在本机明确授权后即可待命，无需再进入设置。</small>
+        <small v-else>登录设备所属账号后可开启；重启不会自动授权。</small>
+      </span>
+      <div class="host-actions">
+        <label v-if="!localHost?.running && currentUser" title="仅保存提醒偏好，不保存长期授权或登录凭据"><input type="checkbox" :checked="hostReminder" @change="onHostReminderChange"/> 登录后提醒</label>
+        <button v-if="hostReminderPending && !localHost?.running" class="btn btn-sm" type="button" @click="hostReminderPending=false">本次稍后</button>
+        <button v-if="localHost?.running" class="btn btn-sm" type="button" :disabled="localHost.stopping || hostActionBusy" @click="pauseLocalHost">暂停被控 / 结束连接</button>
+        <button v-else-if="currentUser" class="btn btn-sm" type="button" :disabled="!localHost || localHost.stopping || hostActionBusy" @click="quickStartLocalHost">开启被控待命</button>
+        <button v-else class="btn btn-sm" type="button" @click="showAuthModal=true">登录以开启</button>
+      </div>
     </div>
 
     <!-- 仅在浏览器打开尚未初始化的新服务端时弹出安装向导 -->
@@ -431,11 +444,13 @@ import {
   getServerBaseUrl,
   needsHttpConsent,
   getToken,
+  insecureHttpApproved,
   setToken,
   type SetupStatus,
   type UserInfo,
 } from './api';
 import { desktopBridge, type LocalHostStatus } from './tauri-bridge';
+import { loadHostReminder, saveHostReminder, requestHostStart, withHostStartBlocked } from './host-readiness.mjs';
 import AdminSettingsView from './views/AdminSettingsView.vue';
 import AuthView from './views/AuthView.vue';
 import DashboardView from './views/DashboardView.vue';
@@ -517,9 +532,53 @@ function handleUserBoxClick() {
 }
 
 const localHost=ref<LocalHostStatus|null>(null);
+const hostActionBusy=ref(false);
+const hostReminder=ref(isDesktop && loadHostReminder(localStorage));
+const hostReminderPending=ref(false);
 let localHostTimer:number|undefined;
-async function readLocalHost(){if(isDesktop)localHost.value=await desktopBridge.getLocalHostStatus().catch(()=>null);}
-async function pauseLocalHost(){try{await desktopBridge.stopHostAgent();showToast('已暂停本机被控服务');}catch(e){showToast(String(e));}finally{await readLocalHost();}}
+let hostStatusSequence=0;
+async function readLocalHost(){
+  if(!isDesktop)return;
+  const sequence=++hostStatusSequence;
+  const status=await desktopBridge.getLocalHostStatus().catch(()=>null);
+  if(sequence===hostStatusSequence){localHost.value=status;if(status?.running)hostReminderPending.value=false;}
+}
+function onHostReminderChange(event:Event){
+  const enabled=(event.target as HTMLInputElement).checked;
+  if(!isDesktop)return;
+  if(!saveHostReminder(localStorage,enabled)){
+    (event.target as HTMLInputElement).checked=hostReminder.value;showToast('无法保存提醒设置');return;
+  }
+  hostReminder.value=enabled;hostReminderPending.value=enabled&&Boolean(currentUser.value)&&!localHost.value?.running;
+}
+function showHostReminderAfterLogin(){
+  if(isDesktop&&hostReminder.value&&currentUser.value&&!localHost.value?.running)hostReminderPending.value=true;
+}
+async function quickStartLocalHost(){
+  if(!isDesktop||!currentUser.value||hostActionBusy.value)return;
+  hostActionBusy.value=true;
+  try{
+    const result=await requestHostStart({
+      session:()=>{const serverUrl=getServerBaseUrl();return currentUser.value?{serverUrl,token:getToken(),allowInsecureHttp:insecureHttpApproved(serverUrl)}:null;},
+      status:()=>desktopBridge.getLocalHostStatus(),
+      confirm:origin=>window.confirm('允许当前所属账号在本次应用运行期间远程控制本机？\n服务器：'+origin+'\n开始远控时会显示提示；关闭至托盘仍保持本次授权，可随时暂停或完全退出。'),
+      start:params=>desktopBridge.startHostAgent(params),
+    });
+    if(result==='started'){hostReminderPending.value=false;showToast('已授权本机被控，正在连接服务器');}
+    else if(result==='login_required')showToast('请先登录设备所属账号');
+    else if(result==='origin_unapproved')showToast('请先确认当前服务地址的 HTTP 明文风险');
+    else if(result==='not_idle')showToast('本机状态变化或未知，请稍后重试');
+    else if(result==='busy'||result==='session_changed')showToast('当前登录或本机状态正在变化，请稍后重试');
+  }catch(e){showToast(String(e));}
+  finally{hostActionBusy.value=false;await readLocalHost();}
+}
+async function pauseLocalHost(){
+  if(hostActionBusy.value)return;
+  hostActionBusy.value=true;
+  try{await withHostStartBlocked(()=>desktopBridge.stopHostAgent());hostReminderPending.value=false;showToast('已暂停本机被控服务');}
+  catch(e){showToast(String(e));}
+  finally{hostActionBusy.value=false;await readLocalHost();}
+}
 
 async function bootstrap() {
   serverOrigin.value=getServerBaseUrl();
@@ -537,14 +596,17 @@ async function bootstrap() {
     }
     needSetupWizard.value = false;
 
-    if (!getToken()){currentUser.value=null;if(activeTab.value==='admin')activeTab.value='remote';}
-    if (getToken()) {
-      try {
-        currentUser.value = await apiRequest<UserInfo>('/api/auth/me');
-      } catch {
-        setToken('');
-        currentUser.value = null;
-        if (isDesktop) await desktopBridge.stopHostAgent().catch(() => {});
+    if (!getToken()){
+      currentUser.value=null;hostReminderPending.value=false;if(activeTab.value==='admin')activeTab.value='remote';
+      if(isDesktop)await withHostStartBlocked(()=>desktopBridge.stopHostAgent()).catch(e=>showToast('暂停本机被控未完成：'+String(e)));
+    }else{
+      const hadUser=Boolean(currentUser.value);
+      try{
+        currentUser.value=await apiRequest<UserInfo>('/api/auth/me');
+        if(!hadUser)showHostReminderAfterLogin();
+      }catch{
+        setToken('');currentUser.value=null;hostReminderPending.value=false;
+        if(isDesktop)await withHostStartBlocked(()=>desktopBridge.stopHostAgent()).catch(e=>showToast('暂停本机被控未完成：'+String(e)));
       }
     }
     if (currentUser.value?.role === 'admin') activeTab.value = 'admin';
@@ -561,6 +623,7 @@ async function onSetupCompleted(payload: { user: UserInfo; brandName: string }) 
   if (payload.user.role === 'admin') activeTab.value = 'admin';
   brandName.value = payload.brandName;
   showToast('服务端初始化成功！');
+  showHostReminderAfterLogin();
 }
 
 async function onAuthenticated(user: UserInfo) {
@@ -568,15 +631,21 @@ async function onAuthenticated(user: UserInfo) {
   if (user.role === 'admin') activeTab.value = 'admin';
   showAuthModal.value = false;
   showToast(`已登录账号：${user.username}`);
+  showHostReminderAfterLogin();
 }
 
 async function logout() {
-  await closeRemoteSession();
-  if (isDesktop) await desktopBridge.stopHostAgent().catch(() => {});
-  setToken('');
-  currentUser.value = null;
-  if (activeTab.value === 'admin') activeTab.value = 'remote';
-  showToast('已退出登录');
+  try{
+    await withHostStartBlocked(async()=>{
+      await closeRemoteSession();
+      if(isDesktop)await desktopBridge.stopHostAgent();
+      setToken('');
+      currentUser.value=null;hostReminderPending.value=false;
+      if(activeTab.value==='admin')activeTab.value='remote';
+    });
+    showToast('已退出登录');
+  }catch(e){showToast('退出未完成，请先暂停本机被控：'+String(e));}
+  finally{await readLocalHost();}
 }
 
 async function openRemoteSession(payload: { deviceId: string; password: string; openFiles: boolean }) {
@@ -647,6 +716,9 @@ onUnmounted(()=>{if(localHostTimer)clearInterval(localHostTimer);});
 <style scoped>
 .http-indicator{color:#92400e;background:#fff1cb;padding:2px 5px;border-radius:5px;font-size:10px;white-space:nowrap;}
 .host-visible{display:flex;align-items:center;justify-content:space-between;padding:8px 18px;background:#fff4dc;color:#815a08;font-size:13px;gap:12px;flex-shrink:0}.host-visible.active{background:#ffe5dd;color:#923118}.host-visible .btn{white-space:nowrap}
+.host-visible{flex-wrap:wrap}.host-visible.host-idle{background:var(--panel,#f5f7fb);color:var(--text-primary,#475569);border-bottom:1px solid var(--border,#dce2ec)}
+.host-visible.host-reminder{background:#e9f2ff;color:#254f86}.host-copy{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px 10px}.host-copy small{font-size:12px}
+.host-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.host-actions label{display:flex;gap:4px;align-items:center;font-size:12px;white-space:nowrap}
 .uu-shell {
   width: 100vw;
   height: 100vh;
