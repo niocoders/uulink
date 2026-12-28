@@ -39,10 +39,39 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
         run: |
           node scripts/check-version.mjs "$RELEASE_TAG"
-          node --test scripts/test_server_switch.mjs
+          node --test scripts/test_server_switch.mjs scripts/test_server_origin.mjs
           bash -n scripts/install-server-updater.sh
           python3 scripts/test_install_server_updater.py
           python3 scripts/test_uulink_upgrade_worker.py
+      - name: Check update signing readiness
+        if: github.event_name != 'pull_request'
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag || (startsWith(github.ref, 'refs/tags/v') && github.ref_name) || '' }}
+          UPDATE_SIGNING_KEY: ${{ secrets.UULINK_UPDATE_SIGNING_KEY }}
+          UPDATE_PUBLIC_KEY: ${{ vars.UULINK_UPDATE_PUBLIC_KEY_DER_BASE64 || '' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$UPDATE_SIGNING_KEY" || -z "$UPDATE_PUBLIC_KEY" ]]; then
+            echo "SIGNING_NOT_READY: configure release signing secret and matching public variable."
+            if [[ -n "$RELEASE_TAG" ]]; then exit 1; fi
+            exit 0
+          fi
+          umask 077
+          KEY_FILE="$(mktemp)"
+          trap 'rm -f "$KEY_FILE"' EXIT
+          printf '%s\n' "$UPDATE_SIGNING_KEY" > "$KEY_FILE"
+          if ! PUBLIC_DER="$(openssl rsa -in "$KEY_FILE" -RSAPublicKey_out -outform DER 2>/dev/null | base64 -w0)" || [[ "$PUBLIC_DER" != "$UPDATE_PUBLIC_KEY" ]]; then
+            echo "SIGNING_NOT_READY: signing key invalid or does not match the pinned public variable."
+            if [[ -n "$RELEASE_TAG" ]]; then exit 1; fi
+            exit 0
+          fi
+          BITS="$(openssl rsa -in "$KEY_FILE" -pubout 2>/dev/null | openssl pkey -pubin -text -noout 2>/dev/null | sed -n 's/^Public-Key: (\([0-9]*\) bit).*$/\1/p')"
+          if [[ ! "$BITS" =~ ^[0-9]+$ ]] || ((BITS < 2048 || BITS > 8192)); then
+            echo "SIGNING_NOT_READY: use a 2048-8192 bit RSA key."
+            if [[ -n "$RELEASE_TAG" ]]; then exit 1; fi
+            exit 0
+          fi
+          echo "SIGNING_READY: configured key matches pinned public variable."
   build-server-linux:
     name: Server (Linux x86_64 Static MUSL)
     needs: verify-version
@@ -250,7 +279,7 @@ jobs:
             openssl dgst -sha256 -sign "$KEY_FILE" -out release-files/latest.json.sig release-files/latest.json
             echo "Signed update manifest generated"
           else
-            echo "::warning::No signing key configured; automatic update remains unavailable for this release."
+            echo "::error::No signing key configured; refusing formal unsigned release."; exit 1
           fi
           ls -lh release-files/
 

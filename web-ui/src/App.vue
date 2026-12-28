@@ -47,7 +47,7 @@
             class="dot"
             :class="serverConnected ? 'dot-green' : 'dot-gray'"
           ></span>
-          <span class="mono">{{ serverShortLabel }}</span>
+          <span class="mono">{{ serverShortLabel }}</span><span v-if="plaintextServer" class="http-indicator" title="HTTP 明文，建议 HTTPS 或可信 VPN">HTTP 明文</span>
         </button>
 
         <template v-if="isDesktop">
@@ -429,6 +429,7 @@ import {
   apiRequest,
   formatDeviceCode,
   getServerBaseUrl,
+  needsHttpConsent,
   getToken,
   setToken,
   type SetupStatus,
@@ -449,6 +450,8 @@ const brandName = ref('UULink 远程');
 const serverVersion = ref('0.4.0');
 const allowRegister = ref(true);
 const serverConnected = ref(false);
+const serverOrigin=ref(getServerBaseUrl());
+const plaintextServer=computed(()=>needsHttpConsent(serverOrigin.value));
 const needSetupWizard = ref(false);
 
 const currentUser = ref<UserInfo | null>(null);
@@ -473,7 +476,7 @@ const mstscModal = reactive({
 });
 
 const serverShortLabel = computed(() => {
-  const raw = getServerBaseUrl().replace(/^https?:\/\//, '');
+  const raw = serverOrigin.value.replace(/^https?:\/\//, '');
   return raw.length > 26 ? `${raw.slice(0, 24)}…` : raw;
 });
 
@@ -519,6 +522,7 @@ async function readLocalHost(){if(isDesktop)localHost.value=await desktopBridge.
 async function pauseLocalHost(){try{await desktopBridge.stopHostAgent();showToast('已暂停本机被控服务');}catch(e){showToast(String(e));}finally{await readLocalHost();}}
 
 async function bootstrap() {
+  serverOrigin.value=getServerBaseUrl();
   try {
     const st = await apiRequest<SetupStatus>('/api/setup/status');
     serverConnected.value = true;
@@ -641,6 +645,7 @@ onUnmounted(()=>{if(localHostTimer)clearInterval(localHostTimer);});
 </script>
 
 <style scoped>
+.http-indicator{color:#92400e;background:#fff1cb;padding:2px 5px;border-radius:5px;font-size:10px;white-space:nowrap;}
 .host-visible{display:flex;align-items:center;justify-content:space-between;padding:8px 18px;background:#fff4dc;color:#815a08;font-size:13px;gap:12px;flex-shrink:0}.host-visible.active{background:#ffe5dd;color:#923118}.host-visible .btn{white-space:nowrap}
 .uu-shell {
   width: 100vw;

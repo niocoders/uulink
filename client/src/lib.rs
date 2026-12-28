@@ -169,17 +169,17 @@ fn get_local_host_status(state:State<'_,ClientState>)->LocalHostStatus{
     LocalHostStatus{running:state.agent_running.load(Ordering::Relaxed),connected:state.agent_connected.load(Ordering::Relaxed),
         stopping:state.agent_stopping.load(Ordering::Relaxed),active_viewers:state.active_viewers.load(Ordering::Relaxed)}
 }
-fn trusted_server_url(raw:&str)->bool{
+fn trusted_server_url(raw:&str,allow_insecure_http:bool)->bool{
     let Ok(u)=reqwest::Url::parse(raw)else{return false};
     let local=matches!(u.host_str(),Some("localhost"|"127.0.0.1"|"[::1]"|"::1"));
     u.host_str().is_some()&&u.username().is_empty()&&u.password().is_none()&&u.query().is_none()&&u.fragment().is_none()&&u.path()=="/"&&
-        (u.scheme()=="https"||(u.scheme()=="http"&&local))
+        (u.scheme()=="https"||(u.scheme()=="http"&&(local||allow_insecure_http)))&&u.port()!=Some(0)
 }
 #[tauri::command]
-async fn start_host_agent(app:AppHandle,state:State<'_,ClientState>,server_url:String,token:String,access_password:String,confirmed:bool)->Result<(),String>{
+async fn start_host_agent(app:AppHandle,state:State<'_,ClientState>,server_url:String,token:String,access_password:String,confirmed:bool,allow_insecure_http:bool)->Result<(),String>{
     if !confirmed{return Err("必须由本机用户明确开启被控服务".into())}
     if token.trim().is_empty(){return Err("请先登录，再启动被控服务".into())}
-    if !trusted_server_url(&server_url){return Err("远程服务地址必须使用 HTTPS；仅本机回环允许 HTTP".into())}
+    if !trusted_server_url(&server_url,allow_insecure_http){return Err("服务器地址无效或尚未确认 HTTP 明文风险".into())}
     let server_url=reqwest::Url::parse(&server_url).map_err(|_|"服务地址无效".to_string())?.origin().ascii_serialization();
     let mut task_slot=state.agent_task.lock().await;
     if state.install_started.load(Ordering::SeqCst){return Err("安装器已启动；请完成或取消安装后重启客户端".into())}
@@ -438,9 +438,10 @@ mod consent_tests{
         assert!(installation_gate(false,&ControllerActivity{busy:true,rdp_used:false},false).is_err());
         assert!(installation_gate(false,&ControllerActivity{busy:false,rdp_used:true},false).is_err());
     }
-    #[test]fn service_origin_requires_tls_except_loopback(){
-        for value in ["https://desk.example.com","https://desk.example.com:9527/","http://127.0.0.1:9527","http://localhost:9527"]{assert!(trusted_server_url(value),"{value}");}
-        for value in ["http://desk.example.com","http://192.168.1.2:9527","https://name:password@desk.example.com","https://desk.example.com/api","https://desk.example.com/?token=example","file:///tmp/example"]{assert!(!trusted_server_url(value),"{value}");}
+    #[test]fn service_origin_requires_explicit_http_consent(){
+        for value in ["https://desk.example.com","https://desk.example.com:9527/","http://127.0.0.1:9527","http://localhost:9527"]{assert!(trusted_server_url(value,false),"{value}");}
+        for value in ["http://desk.example.com","http://192.168.1.2:9527"]{assert!(!trusted_server_url(value,false),"{value}");assert!(trusted_server_url(value,true),"{value}");}
+        for value in ["https://name:password@desk.example.com","https://desk.example.com/api","https://desk.example.com/?token=example","file:///tmp/example","http://desk.example.com:0"]{assert!(!trusted_server_url(value,true),"{value}");}
     }
     #[test]fn local_identity_does_not_serialize_bearer(){
         let identity=LocalIdentity{device_id:"12345678".into(),access_password:String::new(),server_url:"https://desk.example.com".into(),token:"synthetic-test-token".into()};

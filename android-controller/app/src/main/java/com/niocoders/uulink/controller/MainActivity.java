@@ -32,7 +32,7 @@ import android.widget.Toast;
 import java.net.URI;
 
 /**
- * Android control-only shell. The UI is provided by the chosen HTTPS UULink server.
+ * Android control-only shell. The UI is provided by the chosen HTTP(S) UULink server.
  * No JavaScript bridge, credential injection, screen capture or accessibility permissions.
  */
 public final class MainActivity extends ComponentActivity {
@@ -80,29 +80,37 @@ public final class MainActivity extends ComponentActivity {
         root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
         TextView kicker=text("UULINK  ·  ANDROID",14,GREEN);card.addView(kicker);
         TextView title=text("远程连接",32,DARK);title.setPadding(0,dp(12),0,dp(12));card.addView(title);
-        TextView desc=text("控制已授权的电脑。填写你自己部署并信任的 HTTPS 服务地址，登录后选择设备。",16,DARK);desc.setLineSpacing(dp(3),1);card.addView(desc);
+        TextView desc=text("控制已授权的电脑。填写你自己部署并信任的 HTTP 或 HTTPS 服务地址，登录后选择设备。",16,DARK);desc.setLineSpacing(dp(3),1);card.addView(desc);
         EditText server=new EditText(this);server.setSingleLine(true);server.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
-        server.setHint("https://desk.example.com");server.setText(prefs.getString("origin",""));LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(-1,dp(54));inputLp.topMargin=dp(24);card.addView(server,inputLp);
+        server.setHint("http://192.168.1.10:9527 或 https://域名");server.setText(prefs.getString("origin",""));LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(-1,dp(54));inputLp.topMargin=dp(24);card.addView(server,inputLp);
         Button connect=button("连接服务器");connect.setTextColor(Color.WHITE);connect.setBackgroundTintList(android.content.res.ColorStateList.valueOf(GREEN));LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1,dp(50));btnLp.topMargin=dp(12);card.addView(connect,btnLp);
         if(!homeNotice.isEmpty()){
             TextView notice=text(homeNotice,14,GREEN);notice.setPadding(0,dp(12),0,0);card.addView(notice);
         }
-        TextView safety=text("仅 HTTPS · 不保存服务器密码 · 无手机被控权限",13,DARK);safety.setPadding(0,dp(18),0,0);card.addView(safety);
+        TextView safety=text("HTTPS 推荐 · HTTP 需确认风险 · 不保存密码",13,DARK);safety.setPadding(0,dp(18),0,0);card.addView(safety);
         connect.setOnClickListener(v -> {
             try {
                 URI uri=OriginPolicy.validateOrigin(server.getText().toString().trim());
-                String old=prefs.getString("origin","");
-                if(!old.equals(uri.toString())) clearSessionStorage();
-                prefs.edit().putString("origin",uri.toString()).apply();homeNotice="";open(uri);
-            } catch(Exception ex) {server.setError("请填写有效的 HTTPS 服务地址，禁止嵌入密码或路径");}
+                if(OriginPolicy.isHttp(uri)){
+                    new AlertDialog.Builder(this).setTitle("HTTP 明文连接")
+                        .setMessage(uri.toString()+"\n账号密码和远控数据可能被网络中的第三方读取或篡改。仅建议可信内网或 VPN 使用。")
+                        .setNegativeButton("取消",null).setPositiveButton("仍然连接",(d,w)->openApproved(uri)).show();
+                }else openApproved(uri);
+            } catch(Exception ex) {server.setError("请填写有效的 HTTP 或 HTTPS 服务地址，禁止嵌入密码或路径");}
         });
     }
+    private void openApproved(URI uri){
+        String old=prefs.getString("origin","");
+        if(!old.equals(uri.toString()))clearSessionStorage();
+        prefs.edit().putString("origin",uri.toString()).apply();homeNotice="";open(uri);
+    }
+    private String connectionLabel(URI origin){return (OriginPolicy.isHttp(origin)?"HTTP 明文 · ":"")+origin.getAuthority();}
     private boolean sameOrigin(Uri u) { return OriginPolicy.sameOrigin(approvedOrigin,u.toString()); }
     @SuppressWarnings("SetJavaScriptEnabled")
     private void open(URI origin) {
         approvedOrigin=origin;newRoot();
         LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);bar.setPadding(dp(8),dp(4),dp(8),dp(4));bar.setBackgroundColor(Color.WHITE);
-        status=text(origin.getAuthority(),14,DARK);bar.addView(status,new LinearLayout.LayoutParams(0,-2,1));
+        status=text(connectionLabel(origin),14,OriginPolicy.isHttp(origin)?Color.rgb(146,64,14):DARK);bar.addView(status,new LinearLayout.LayoutParams(0,-2,1));
         Button reload=button("刷新");bar.addView(reload);Button stop=button("退出连接");bar.addView(stop);root.addView(bar,new LinearLayout.LayoutParams(-1,dp(50)));
         web=new WebView(this);web.setBackgroundColor(BG);root.addView(web,new LinearLayout.LayoutParams(-1,0,1));
         WebSettings s=web.getSettings();s.setUserAgentString(s.getUserAgentString()+" UULinkAndroidController/0.4.1");s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setAllowFileAccess(false);s.setAllowContentAccess(false);s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);s.setGeolocationEnabled(false);s.setSafeBrowsingEnabled(true);s.setSupportMultipleWindows(false);s.setJavaScriptCanOpenWindowsAutomatically(false);
@@ -117,14 +125,14 @@ public final class MainActivity extends ComponentActivity {
                 if(sameOrigin(req.getUrl()))return false;
                 Toast.makeText(MainActivity.this,"已阻止跳转到其他服务地址",Toast.LENGTH_SHORT).show();return true;
             }
-            @Override public void onPageStarted(WebView w,String url,android.graphics.Bitmap icon){failedPage=false;status.setText("正在连接…");}
+            @Override public void onPageStarted(WebView w,String url,android.graphics.Bitmap icon){failedPage=false;status.setText(OriginPolicy.isHttp(origin)?"HTTP 明文 · 正在连接…":"正在连接…");}
             @Override public void onReceivedSslError(WebView w,SslErrorHandler handler,SslError error){handler.cancel();failedPage=true;status.setText("证书校验失败");}
-            @Override public void onReceivedError(WebView w,WebResourceRequest req,WebResourceError error){if(req.isForMainFrame()){failedPage=true;status.setText("连接失败 · 请检查 HTTPS");}}
+            @Override public void onReceivedError(WebView w,WebResourceRequest req,WebResourceError error){if(req.isForMainFrame()){failedPage=true;status.setText("连接失败 · 请检查地址和网络");}}
             @Override public void onReceivedHttpError(WebView w,WebResourceRequest req,WebResourceResponse response){
                 if(req.isForMainFrame()){failedPage=true;status.setText("HTTP "+response.getStatusCode());}
             }
             @Override public void onPageFinished(WebView w,String url){
-                if(!failedPage&&sameOrigin(Uri.parse(url)))status.setText(origin.getAuthority());
+                if(!failedPage&&sameOrigin(Uri.parse(url)))status.setText(connectionLabel(origin));
             }
             @Override public boolean onRenderProcessGone(WebView w,RenderProcessGoneDetail detail){
                 if(w==web){View parent=(View)w.getParent();if(parent instanceof LinearLayout)((LinearLayout)parent).removeView(w);web=null;w.destroy();clearSessionStorage();homeNotice="网页渲染进程已结束。请重新连接并登录。";home();}

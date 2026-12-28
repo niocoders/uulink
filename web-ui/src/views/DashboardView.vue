@@ -279,6 +279,7 @@ import {
   formatDeviceCode,
   getRecent,
   getServerBaseUrl,
+  insecureHttpApproved,
   getToken,
   LS_DEFAULT_PRESET,
   removeRecent,
@@ -348,7 +349,7 @@ async function toggleLocalHost(){
     else{
       if(!getToken()){emit('toast','请先登录设备所属账号');return;}
       if(!window.confirm('允许当前账号在本次应用运行期间控制本机？远控开始时会显示本机提示，可随时暂停或完全退出。'))return;
-      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true});emit('toast','已授权本机被控，正在连接');
+      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true,allowInsecureHttp:insecureHttpApproved(getServerBaseUrl())});emit('toast','已授权本机被控，正在连接');
     }
   }catch(e){emit('toast',String(e));}finally{await refreshLocalHost();}
 }

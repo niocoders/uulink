@@ -60,6 +60,7 @@ export const desktopBridge = {
     token: string;
     accessPassword: string;
     confirmed: boolean;
+    allowInsecureHttp: boolean;
   }): Promise<void> {
     if (!isTauriEnv()) return;
     await tauriInvoke('start_host_agent', params);

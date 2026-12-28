@@ -1,4 +1,8 @@
 import { isTauriEnv } from './tauri-bridge';
+import {normalizeServerUrl,needsHttpConsent,httpConsentGranted,confirmHttpConsent} from './server-origin.mjs';
+export {normalizeServerUrl,needsHttpConsent};
+export function insecureHttpApproved(origin:string):boolean{return httpConsentGranted(origin,sessionStorage);}
+export function approveInsecureHttp(origin:string):boolean{return confirmHttpConsent(origin,sessionStorage,approved=>window.confirm('HTTP 明文连接：'+approved+'\n账号密码、设备信息和远控内容可能被网络中的第三方读取或篡改。仅在可信内网/VPN使用；仍要继续吗？'));}
 
 const LS_SERVER = 'uulink_server_url';
 const LS_TOKEN = 'uulink_auth_token';
@@ -11,7 +15,7 @@ export const LS_DEFAULT_PRESET = 'uulink_default_preset';
 export function getDefaultServerUrl(): string {
   const envUrl = (import.meta as any).env?.VITE_SERVER_URL;
   if (envUrl && String(envUrl).trim()) {
-    return String(envUrl).trim().replace(/\/+$/, '');
+    return normalizeServerUrl(String(envUrl))||'http://127.0.0.1:9527';
   }
   if (!isTauriEnv() && typeof window !== 'undefined' && window.location.origin.startsWith('http')) {
     return window.location.origin;
@@ -23,36 +27,24 @@ export function hasCustomServer(): boolean {
   return Boolean(localStorage.getItem(LS_SERVER));
 }
 
-export function normalizeServerUrl(url: string): string {
-  let clean=url.trim();
-  if(!clean)return '';
-  if(!/^https?:\/\//i.test(clean)){
-    clean=(/^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?$/i.test(clean)?'http://':'https://')+clean;
-  }
-  try{
-    const parsed=new URL(clean);
-    if(!['http:','https:'].includes(parsed.protocol)||parsed.username||parsed.password||parsed.pathname!=='/'||parsed.search||parsed.hash)return '';
-    if(parsed.protocol==='http:'&&!['localhost','127.0.0.1','[::1]'].includes(parsed.hostname))return '';
-    return parsed.origin;
-  }catch{return ''}
-}
-
 export function getServerBaseUrl(): string {
   const saved=localStorage.getItem(LS_SERVER);
-  return saved?.trim().replace(/\/+$/,'')||getDefaultServerUrl();
+  return saved?(normalizeServerUrl(saved)||saved.trim()):getDefaultServerUrl();
 }
 
 export function setServerBaseUrl(url: string) {
   const previous=getServerBaseUrl();
   const clean=normalizeServerUrl(url);
-  if(url.trim()&&!clean)throw new Error('远程服务地址必须为 HTTPS，仅本机回环允许 HTTP');
+  if(url.trim()&&!clean)throw new Error('服务器地址格式错误，支持 HTTP 或 HTTPS 完整来源');
   const next=clean||getDefaultServerUrl();
+  if(!insecureHttpApproved(next))throw new Error('请先确认 HTTP 明文连接风险');
   if(next!==previous){setToken('');localStorage.removeItem(LS_RECENT);}
   if(clean)localStorage.setItem(LS_SERVER,clean);else localStorage.removeItem(LS_SERVER);
 }
 
 export function getToken(): string {
-  return sessionStorage.getItem(TOKEN_ORIGIN)===getServerBaseUrl()?sessionStorage.getItem(LS_TOKEN)||'':'';
+  const origin=getServerBaseUrl();
+  return insecureHttpApproved(origin)&&sessionStorage.getItem(TOKEN_ORIGIN)===origin?sessionStorage.getItem(LS_TOKEN)||'':'';
 }
 
 export function setToken(token: string) {
@@ -69,7 +61,10 @@ export function getWsBaseUrl(): string {
 
 export async function apiRequest<T = any>(path: string, options: RequestInit = {}): Promise<T> {
   const base = getServerBaseUrl();
-  if(!normalizeServerUrl(base))throw new Error('服务器地址不安全或格式错误。请使用 HTTPS，或本机回环 HTTP。');
+  if(!normalizeServerUrl(base))throw new Error('服务器地址格式错误，请填写 HTTP 或 HTTPS 来源。');
+  const publicStatus=(path==='/api/setup/status'||path==='/api/health')&&(!options.method||options.method.toUpperCase()==='GET')&&!options.body&&!options.headers;
+  // Only unauthenticated read-only status probes are exempt from local HTTP consent.
+  if(!publicStatus&&!approveInsecureHttp(base))throw new Error('未确认 HTTP 明文连接，未发送登录或控制请求');
   const token = getToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -80,7 +75,7 @@ export async function apiRequest<T = any>(path: string, options: RequestInit = {
   }
   let resp: Response;
   try {
-    resp = await fetch(`${base}${path}`, { ...options, headers });
+    resp = await fetch(`${base}${path}`, { ...options, headers, redirect:'error' });
   } catch {
     throw new Error('无法连接服务器，请在「设置 - 服务器设置」中检查地址');
   }
@@ -108,7 +103,7 @@ export async function probeServer(url: string, timeoutMs = 5000): Promise<SetupS
   const ctrl = new AbortController();
   const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const resp = await fetch(`${clean}/api/setup/status`, { signal: ctrl.signal });
+    const resp = await fetch(`${clean}/api/setup/status`, { signal: ctrl.signal, redirect:'error', credentials:'omit' });
     if (!resp.ok) throw new Error(`服务器返回 HTTP ${resp.status}`);
     const data = (await resp.json()) as SetupStatus;
     if (typeof data.initialized !== 'boolean') throw new Error('该地址不是 UULink 服务端');

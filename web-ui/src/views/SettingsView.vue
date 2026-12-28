@@ -62,13 +62,13 @@
         </div>
 
         <div class="form-block">
-          <label class="field-label">服务器地址（支持 IP:端口 或 HTTPS 域名）</label>
+          <label class="field-label">服务器地址（支持 HTTP / HTTPS / IP:端口）</label>
           <div class="url-row">
             <input
               v-model="serverInput"
               class="input mono"
               style="font-size: 14px"
-              placeholder="例如：http://127.0.0.1:9527 或 https://desk.example.com"
+              placeholder="例如：http://192.168.1.10:9527 或 https://desk.example.com"
               :disabled="probing || applyingServer"
               @keyup.enter="saveAndApplyServer"
             />
@@ -108,6 +108,7 @@
           </div>
         </div>
 
+        <p v-if="needsHttpConsent(serverInput)" class="http-warning">HTTP 明文连接：登录信息和远控数据不会加密，仅建议可信内网或 VPN 使用。</p>
         <!-- 探测结果反馈框 -->
         <div
           v-if="probeResult"
@@ -297,6 +298,9 @@ import {
   hasCustomServer,
   LS_DEFAULT_PRESET,
   normalizeServerUrl,
+  approveInsecureHttp,
+  insecureHttpApproved,
+  needsHttpConsent,
   probeServer,
   setServerBaseUrl,
 } from '../api';
@@ -421,7 +425,8 @@ async function testConnection() {
 }
 async function applyServerAddress(normalized:string,reset:boolean){
   if(probing.value||applyingServer.value)return;
-  if(!normalized){emit('toast','请输入有效的 HTTPS 地址（仅本机允许 HTTP）');return;}
+  if(!normalized){emit('toast','请输入有效的 HTTP 或 HTTPS 地址');return;}
+  if(!approveInsecureHttp(normalized)){emit('toast','已取消 HTTP 明文连接；原设置未变更');return;}
   applyingServer.value=true;
   try{
     const result=await performServerSwitch({
@@ -456,7 +461,7 @@ async function toggleHostService() {
     else{
       if(!getToken()){emit('toast','请先登录设备所属账号');return;}
       if(!window.confirm('允许当前账号在本次应用运行期间控制本机？远控开始时会显示本机提示。关闭至托盘仍保持授权，可随时暂停或完全退出。'))return;
-      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true});
+      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true,allowInsecureHttp:insecureHttpApproved(getServerBaseUrl())});
       emit('toast','已授权本机被控，正在连接服务器');
     }
   }catch(e){emit('toast',String(e));}finally{await refreshHost();}
@@ -483,6 +488,7 @@ onMounted(refreshHost);
 </script>
 
 <style scoped>
+.http-warning{margin-top:10px;color:#92400e;background:#fff7dd;border-radius:8px;padding:10px;font-size:12px;}
 .settings-layout {
   display: flex;
   height: 100%;

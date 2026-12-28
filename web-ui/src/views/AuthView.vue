@@ -59,6 +59,7 @@
         </button>
       </div>
 
+      <p v-if="plaintext" class="am-err">当前服务器使用 HTTP 明文连接。登录与远控数据可能被读取，请仅在可信网络使用。</p>
       <div class="am-form">
         <div>
           <label class="field-label">用户名</label>
@@ -112,7 +113,7 @@
 
 <script setup lang="ts">
 import { computed, ref } from 'vue';
-import { apiRequest, getServerBaseUrl, setToken, type UserInfo } from '../api';
+import { apiRequest, getServerBaseUrl, needsHttpConsent, setToken, type UserInfo } from '../api';
 
 const props = defineProps<{
   brandName: string;
@@ -131,7 +132,8 @@ const password = ref('');
 const busy = ref(false);
 const err = ref('');
 
-const serverLabel = computed(() => getServerBaseUrl().replace(/^https?:\/\//, ''));
+const serverLabel = computed(() => getServerBaseUrl());
+const plaintext=computed(()=>needsHttpConsent(getServerBaseUrl()));
 
 async function submit() {
   err.value = '';
