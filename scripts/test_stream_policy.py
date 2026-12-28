@@ -60,7 +60,7 @@ with tempfile.TemporaryDirectory() as tmp:
         return data
     proc=subprocess.Popen([binary],cwd=root,env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     env.pop("UULINK_ALLOW_LEGACY_WS_TOKEN",None)
-    host=viewer=None
+    host=viewer=viewer2=None
     try:
         for _ in range(100):
             try:request("/api/health");break
@@ -83,7 +83,7 @@ with tempfile.TemporaryDirectory() as tmp:
         ticket=request("/api/devices/ci-device/control-ticket",{},token)["ticket"]
         control_path="/ws/control/ci-device?"+urllib.parse.urlencode({"ticket":ticket})
         viewer=Ws(port,control_path)
-        ready=viewer.recv();assert ready["type"]=="session_ready" and ready["stream_policy"]==result
+        ready=viewer.recv();assert ready["type"]=="session_ready" and ready["stream_policy"]==result and ready["adaptive_video"] is True and ready["viewer_count"]==1
         assert host.recv()["type"]=="viewer_joined"
         replay=Ws(port,control_path)
         try:assert replay.recv()["type"]=="error"
@@ -99,8 +99,25 @@ with tempfile.TemporaryDirectory() as tmp:
         fallback=host.recv()
         assert fallback["type"]=="p2p_stop" and fallback["viewer_id"]==ready["viewer_id"],fallback
         # The same authorized WebSocket still carries normal control after P2P fallback.
-        viewer.send({"type":"stream_config","fps":18446744073709551615,"quality":999,"scale":500})
-        cfg=host.recv();assert cfg["type"]=="stream_config" and (cfg["fps"],cfg["quality"],cfg["scale"])==(30,70,1.0),cfg
+        viewer.send({"type":"stream_config","fps":18446744073709551615,"quality":999,"scale":500,"bitrate_mbps":999})
+        cfg=host.recv();assert cfg["type"]=="stream_config" and (cfg["fps"],cfg["quality"],cfg["scale"],cfg["bitrate_mbps"])==(30,70,1.0,2),cfg
+        viewer.send({"type":"stream_config","adaptive":True,"fps":999,"quality":999,"scale":.01,"bitrate_mbps":0})
+        cfg=host.recv();assert cfg["adaptive"] is True and (cfg["fps"],cfg["quality"],cfg["scale"],cfg["bitrate_mbps"])==(30,70,.3,1),cfg
+        second_ticket=request("/api/devices/ci-device/control-ticket",{},token)["ticket"]
+        viewer2=Ws(port,"/ws/control/ci-device?"+urllib.parse.urlencode({"ticket":second_ticket}))
+        second_ready=viewer2.recv();assert second_ready["type"]=="session_ready" and second_ready["viewer_count"]==2 and second_ready["viewer_id"]!=ready["viewer_id"]
+        join=host.recv();assert join["type"]=="viewer_joined" and join["viewer_count"]==2
+        assert viewer.recv()=={"type":"viewer_count","viewer_count":2}
+        # Forged lifecycle cannot switch automatic configuration on for shared capture.
+        viewer.send({"type":"viewer_count","viewer_count":1})
+        viewer.send({"type":"stream_config","adaptive":True,"fps":10,"bitrate_mbps":1})
+        viewer.send({"type":"stream_config","fps":20,"quality":60,"scale":.8})
+        cfg=host.recv();assert cfg["type"]=="stream_config" and not cfg.get("adaptive") and cfg["fps"]==20,cfg
+        viewer2.close();viewer2=None
+        left=host.recv();assert left["type"]=="viewer_left" and left["viewer_count"]==1
+        assert viewer.recv()=={"type":"viewer_count","viewer_count":1}
+        viewer.send({"type":"stream_config","adaptive":True,"fps":10,"bitrate_mbps":1})
+        cfg=host.recv();assert cfg["adaptive"] is True and cfg["fps"]==10 and cfg["bitrate_mbps"]==1,cfg
         update=request("/api/admin/config",{"max_fps":20,"max_quality":55,"max_bitrate_mbps":1},admin,"PUT")["stream_policy"]
         assert update["max_fps"]==20 and update["max_quality"]==55 and update["max_bitrate_mbps"]==1
         assert host.recv()["policy"]==update
@@ -109,13 +126,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert host.recv()["type"]=="viewer_left"
         for _ in range(30):
             events=request("/api/admin/audit",token=admin)["events"]
-            if any(e["action"]=="control_disconnected" for e in events):break
+            if sum(e["action"]=="control_disconnected" for e in events)==2:break
             time.sleep(.1)
         session=[e for e in events if e["action"].startswith("control_")]
-        assert [e["action"] for e in session]==["control_disconnected","control_connected"],session
-        assert all(e["target"]=="ci-device" and e["session_id"]==ready["viewer_id"] and e["actor_id"]==2 for e in session)
+        assert [e["action"] for e in session]==["control_disconnected","control_disconnected","control_connected","control_connected"],session
+        assert all(e["target"]=="ci-device" and e["session_id"] in {ready["viewer_id"],second_ready["viewer_id"]} and e["actor_id"]==2 for e in session)
         request("/api/admin/audit",token=token,expected=403)
     finally:
+        if viewer2:viewer2.close()
         if viewer:viewer.close()
         if host:host.close()
         proc.terminate();proc.wait(timeout=10)

@@ -88,6 +88,7 @@ pub async fn run_host_agent(
         let target_fps = Arc::new(AtomicU32::new(60));
         let target_quality = Arc::new(AtomicU8::new(82));
         let target_scale_pct = Arc::new(AtomicU8::new(100));
+        let target_bitrate=Arc::new(AtomicU32::new(u32::MAX));
         let stream_policy=Arc::new(Mutex::new(StreamPolicy::default()));
 
         // WebRTC 视频和自由光标路径（可直连或经 TURN，可靠输入保持 WS）
@@ -128,6 +129,7 @@ pub async fn run_host_agent(
         let fps_stream = target_fps.clone();
         let qual_stream = target_quality.clone();
         let scale_stream = target_scale_pct.clone();
+        let bitrate_stream=target_bitrate.clone();
         let stop_stream = stop_flag.clone();
         let tx_stream = out_tx.clone();
         let p2p_stream = p2p.clone();
@@ -143,7 +145,7 @@ pub async fn run_host_agent(
                     continue;
                 }
                 let mon = mon_stream.load(Ordering::Relaxed);
-                let policy=policy_stream.lock().map(|p|*p).unwrap_or_default().normalized();
+                let policy=policy_stream.lock().map(|p|*p).unwrap_or_default().with_target_bitrate(bitrate_stream.load(Ordering::Relaxed) as u64);
                 let (fps,requested_quality,requested_scale)=policy.request(fps_stream.load(Ordering::Relaxed) as u64,qual_stream.load(Ordering::Relaxed) as u64,scale_stream.load(Ordering::Relaxed) as f64/100.0);
                 let target=(fps,requested_quality,requested_scale,policy.max_bitrate_mbps);
                 if target!=last_target{last_target=target;adaptive_quality=requested_quality;adaptive_scale=requested_scale;recovery=0;}
@@ -278,10 +280,19 @@ pub async fn run_host_agent(
                                 let _=tokio::join!(input_worker.send(InputCommand::Release(release)),p2p.revoke(&viewer_id));
                             }
                             let cnt=inputs.count();
-                            let previous=viewer_count.swap(cnt,Ordering::Relaxed);
+                            let previous=viewer_count.load(Ordering::Relaxed);
+                            if previous==0&&cnt>0{
+                                // Start conservatively until the new controller's explicit preset arrives.
+                                // Prevent the 60 FPS/full-resolution first burst on a constrained WAN.
+                                let policy=stream_policy.lock().map(|p|*p).unwrap_or_default().normalized();
+                                target_fps.store(policy.default_fps.min(24),Ordering::Relaxed);
+                                target_quality.store(policy.default_quality.min(65),Ordering::Relaxed);
+                                target_scale_pct.store(70,Ordering::Relaxed);
+                                target_bitrate.store(policy.max_bitrate_mbps.min(5),Ordering::Relaxed);
+                                if let Some(window)=app.get_webview_window("main"){let _=window.show();let _=window.set_focus();}}
+                            viewer_count.store(cnt,Ordering::Relaxed);
                             connected.store(true,Ordering::Relaxed);
                             tray_status(&app,&if cnt>0{format!("UULink · 正在被控（{cnt} 个会话），可暂停")}else{"UULink · 已连接，等待远控".into()});
-                            if previous==0&&cnt>0{if let Some(window)=app.get_webview_window("main"){let _=window.show();let _=window.set_focus();}}
                             if cnt == 0 && privacy_state.load(Ordering::Relaxed) {
                                 let _ = set_privacy_curtain(&app, false);
                                 privacy_state.store(false, Ordering::Relaxed);
@@ -301,10 +312,13 @@ pub async fn run_host_agent(
                                 }
                             }
                             "stream_config" if forced_vid.is_empty() => {
+                                if val.get("adaptive").and_then(|v|v.as_bool())==Some(true)&&viewer_count.load(Ordering::Relaxed)!=1{continue;}
                                 if let Some(m)=val.get("monitor").and_then(|v|v.as_u64()){target_monitor.store(m.min(64) as usize,Ordering::Relaxed);}
                                 let policy=stream_policy.lock().map(|p|*p).unwrap_or_default().normalized();
                                 let(fps,q,s)=policy.request(val.get("fps").and_then(|v|v.as_u64()).unwrap_or(policy.default_fps as u64),val.get("quality").and_then(|v|v.as_u64()).unwrap_or(policy.default_quality as u64),val.get("scale").and_then(|v|v.as_f64()).unwrap_or(1.0));
                                 target_fps.store(fps,Ordering::Relaxed);target_quality.store(q,Ordering::Relaxed);target_scale_pct.store(s,Ordering::Relaxed);
+                                let bitrate=policy.with_target_bitrate(val.get("bitrate_mbps").and_then(|v|v.as_u64()).unwrap_or(policy.max_bitrate_mbps as u64));
+                                target_bitrate.store(bitrate.max_bitrate_mbps,Ordering::Relaxed);
                             }
                             "mouse_move" => {
                                 let x = val.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0);

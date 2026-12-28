@@ -277,7 +277,6 @@ async fn handle_control_socket(
     }
     let (tx, mut rx) = ws_queue();
     host_viewers.insert(viewer_id.clone(), tx.clone());
-    drop(gate);
 
     let cfg=state.config.read().await;
     let ice_servers=cfg.ice_servers.clone();
@@ -291,7 +290,9 @@ async fn handle_control_socket(
             "host_os": host_os,
             "monitors": host_monitors,
             "ice_servers": ice_servers,
-            "stream_policy":stream_policy
+            "stream_policy":stream_policy,
+            "adaptive_video":true,
+            "viewer_count":host_viewers.len()
         })
         .to_string(),
     ));
@@ -306,6 +307,12 @@ async fn handle_control_socket(
         })
         .to_string(),
     ));
+
+    // Serialize joins/leaves and automatic configuration under the same gate.
+    // Existing viewers must pause adaptive requests when capture is shared.
+    let count_notice=json!({"type":"viewer_count","viewer_count":host_viewers.len()}).to_string();
+    for viewer in host_viewers.iter(){if viewer.key()!=&viewer_id{let _=viewer.value().send(Message::Text(count_notice.clone()));}}
+    drop(gate);
 
     let mut send_task = tokio::spawn(async move {
         while let Some(delivery) = rx.recv().await {
@@ -333,11 +340,19 @@ async fn handle_control_socket(
                     // Never forward forged server lifecycle, policy or tunnel messages.
                     if !matches!(kind,"p2p_offer"|"p2p_ice"|"p2p_stop"|"stream_config"|"mouse_move"|"mouse_down"|"mouse_up"|"mouse_wheel"|"key_down"|"key_up"|"key_combo"|"privacy_screen"|"clipboard_get"|"clipboard_set"|"file_list"|"file_upload"|"file_download"){continue;}
                     if kind=="stream_config"{
+                        let _gate=state.update_gate.lock().await;
+                        let automatic=val.get("adaptive").and_then(|v|v.as_bool())==Some(true);
+                        if automatic&&host_viewers.len()!=1{continue;}
                         let cfg=state.config.read().await;
                         let p=cfg.stream_policy();
                         let(fps,quality,scale)=p.request(val.get("fps").and_then(|v|v.as_u64()).unwrap_or(p.default_fps as u64),val.get("quality").and_then(|v|v.as_u64()).unwrap_or(p.default_quality as u64),val.get("scale").and_then(|v|v.as_f64()).unwrap_or(1.0));
-                        val["fps"]=json!(fps);val["quality"]=json!(quality);val["scale"]=json!((scale as f64)/100.0);
+                        val["fps"]=json!(if automatic{fps.min(p.default_fps)}else{fps});val["quality"]=json!(if automatic{quality.min(p.default_quality)}else{quality});val["scale"]=json!((scale as f64)/100.0);
+                        let bitrate=p.with_target_bitrate(val.get("bitrate_mbps").and_then(|v|v.as_u64()).unwrap_or(p.max_bitrate_mbps as u64));
+                        val["bitrate_mbps"]=json!(bitrate.max_bitrate_mbps);
                         drop(cfg);
+                        // Send under the gate so a racing viewer join cannot bypass the shared-stream guard.
+                        if let Some(obj)=val.as_object_mut(){obj.insert("viewer_id".to_string(),json!(viewer_id));}
+                        let _=host_tx.send(Message::Text(val.to_string()));continue;
                     }
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("viewer_id".to_string(), json!(viewer_id));
@@ -356,6 +371,8 @@ async fn handle_control_socket(
 
     let _gate=state.update_gate.lock().await;
     host_viewers.remove(&viewer_id);
+    let count_notice=json!({"type":"viewer_count","viewer_count":host_viewers.len()}).to_string();
+    for viewer in host_viewers.iter(){let _=viewer.value().send(Message::Text(count_notice.clone()));}
     let _ = host_tx.send(Message::Text(
         json!({
             "type": "viewer_left",

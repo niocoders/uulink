@@ -17,6 +17,7 @@
         <span class="net-tag" :class="connectionBadge.tone" :title="connectionBadge.detail">{{ connectionBadge.label }}</span>
         <span class="mono" :title="rttTitle">{{ rttDisplay }} · {{ fpsDisplay }}</span>
         <span>展开控制栏 ▾</span>
+        <button class="hud-action quit" @click.stop="emit('close')">结束远控</button>
       </div>
 
       <div
@@ -41,6 +42,9 @@
           <span class="mono" :title="'实际绘制 FPS；策略上限 '+streamPolicy.max_fps+' FPS / '+streamPolicy.max_bitrate_mbps+' Mbps 单源视频'">{{ fpsDisplay }}</span>
           <i>|</i>
           <span class="mono">{{ canvasW }}×{{ canvasH }}</span>
+          <i>|</i>
+          <span class="mono" title="浏览器实际接收的完整 JPEG 有效负载速率，不含协议开销、丢失分片、重复中继帧">{{ videoMbps===null?'— Mbps':videoMbps.toFixed(1)+' Mbps' }}</span>
+          <span v-if="qualityPreset==='server_default' && adaptiveSupported" class="mono" :title="adaptiveDetail">{{ adaptiveBadge }}</span>
         </div>
 
         <select
@@ -63,7 +67,7 @@
           class="hud-sel"
           @change="applyPreset"
         >
-          <option value="server_default">服务端默认</option>
+          <option value="server_default">服务端默认（自适应）</option>
           <option value="office444">办公高画质</option>
           <option value="uhd4k">原始分辨率高画质</option>
           <option value="esports144">最高 120 FPS（目标）</option>
@@ -288,6 +292,7 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { apiRequest, getWsBaseUrl, LS_DEFAULT_PRESET } from '../api';
 import {fittedRect,normalizedPoint,cursorDelta,startPad,stepPad,shouldTap,type PadGesture} from '../touch-controller.mjs';
 import {selectedIcePath,p2pDeadlineExceeded,connectionPresentation,type PeerPhase,type VideoSource,type IcePath} from '../transport-status.mjs';
+import {AdaptiveStream,FrameWindow,type StreamTarget} from '../adaptive-stream.mjs';
 
 const props = defineProps<{
   deviceId: string;
@@ -332,6 +337,14 @@ function applyStreamPolicy(raw:any){
   const mf=Math.min(120,Math.max(10,Number(raw.max_fps))),mq=Math.min(96,Math.max(35,Number(raw.max_quality)));
   streamPolicy.value={default_fps:Math.min(mf,Math.max(10,Number(raw.default_fps)||60)),default_quality:Math.min(mq,Math.max(35,Number(raw.default_quality)||82)),max_fps:mf,max_quality:mq,max_bitrate_mbps:Math.min(500,Math.max(1,Number(raw.max_bitrate_mbps)))};
 }
+const adaptive = new AdaptiveStream(streamPolicy.value);
+const adaptiveSupported=ref(false), viewerCount=ref(0), adaptiveTarget=ref<StreamTarget|null>(null);
+const videoMbps=ref<number|null>(null);
+const adaptiveBadge=computed(()=>viewerCount.value!==1?'自适应暂停':adaptiveTarget.value?'自动 '+adaptiveTarget.value.fps+' FPS':'自动画质');
+const adaptiveDetail=computed(()=>viewerCount.value!==1?'被控端共享同一采集设置；多个控制端时暂停自动请求，手动设置仍可使用。':'当前请求的目标，不代表实际编码参数；依据成功绘制帧和浏览器积压动态调整，受服务端策略限制。');
+const frameWindow=new FrameWindow();
+let sampleAt=0,sampleSource:'rtc'|'ws'|null=null;
+let sessionReady=false;
 const wsRttMs = ref<number|null>(null);
 const rtcRttMs = ref<number|null>(null);
 const fps = ref(0);
@@ -374,7 +387,7 @@ let pingSent: {nonce:number;at:number}|null=null;
 let lastWsPongAt: number|null=null;
 let lastMoveTs = 0;
 let rendering = false;
-type VideoFrame={blob:Blob;source:'rtc'|'ws';peer?:RTCPeerConnection};
+type VideoFrame={blob:Blob;source:'rtc'|'ws';peer?:RTCPeerConnection;receivedAt:number};
 let pendingFrame: VideoFrame | null = null;
 let disposed = false;
 let terminalReason='';
@@ -411,6 +424,9 @@ function sendJson(obj: Record<string, unknown>) {
     if(ctrlDc.bufferedAmount>32*1024)return;
     try{ctrlDc.send(JSON.stringify(obj));return;}catch{}
   }
+  // On a congested fallback socket, free pointer motion is replaceable. Never
+  // discard ordered keys/buttons/drag/wheel or other reliable protocol messages.
+  if(t==='mouse_move'&&!activePointer&&ws&&ws.bufferedAmount>64*1024)return;
   sendWs(obj);
 }
 
@@ -452,7 +468,7 @@ function handleP2pFrameChunk(buf: ArrayBuffer, peer:RTCPeerConnection) {
     frameBuckets.delete(frameId);
     lastP2pFrame=frameId;lastP2pReceivedAt=performance.now();
     for(const id of frameBuckets.keys())if(!newerFrame(id,frameId))frameBuckets.delete(id);
-    void renderFrame({blob:new Blob(bucket.parts as BlobPart[],{type:'image/jpeg'}),source:'rtc',peer});
+    offerFrame({blob:new Blob(bucket.parts as BlobPart[],{type:'image/jpeg'}),source:'rtc',peer});
   }
 }
 
@@ -633,7 +649,7 @@ function releasePadPointer(e?:PointerEvent,cancelled=true){
 function switchTouchMode(){
   releaseInputs();dragNext.value=false;touchRight.value=false;touchMode.value=touchMode.value==='pad'?'direct':'pad';resetPadCursor();
 }
-function changeMonitor(){releaseInputs();dragNext.value=false;touchRight.value=false;resetPadCursor();pushQualityConfig();}
+function changeMonitor(){releaseInputs();dragNext.value=false;touchRight.value=false;resetPadCursor();pushQualityConfig(true);}
 function onMouseMove(e: MouseEvent) {
   const now = performance.now();
   if (now - lastMoveTs < 12) return;
@@ -717,17 +733,29 @@ function sendCombo(keys: string[]) {
 }
 
 function applyPreset() {
-  pushQualityConfig();
+  pushQualityConfig(true);
   emit('toast', '已切换实时画质与帧率');
 }
 
-function pushQualityConfig() {
-  const map: Record<string, { fps: number; quality: number; scale: number }> = {
+function sendAdaptiveTarget(target:StreamTarget){
+  if(!sessionReady||disposed||terminalReason||viewerCount.value!==1||!adaptiveSupported.value||qualityPreset.value!=='server_default')return;
+  adaptiveTarget.value=target;
+  sendWs({type:'stream_config',adaptive:true,monitor:currentMonitor.value,...target});
+}
+function resetFrameWindow(){frameWindow.reset();sampleAt=performance.now();sampleSource=null;videoMbps.value=null;}
+function pushQualityConfig(explicit=false) {
+  if(qualityPreset.value==='server_default'&&adaptiveSupported.value){
+    adaptiveTarget.value=null;resetFrameWindow();
+    const target=adaptive.reset(streamPolicy.value);
+    if(viewerCount.value===1){sendAdaptiveTarget(target);return;}
+    if(!explicit)return;
+  }else adaptiveTarget.value=null;
+  const map: Record<string, { fps: number; quality: number; scale: number; bitrate_mbps?: number }> = {
     server_default: { fps: streamPolicy.value.default_fps, quality: streamPolicy.value.default_quality, scale: 1.0 },
     office444: { fps: 60, quality: 88, scale: 1.0 },
     uhd4k: { fps: 60, quality: 95, scale: 1.0 },
     esports144: { fps: 120, quality: 78, scale: 1.0 },
-    eco: { fps: 30, quality: 55, scale: 0.75 },
+    eco: { fps: 30, quality: 55, scale: 0.75, bitrate_mbps: Math.min(5,streamPolicy.value.max_bitrate_mbps) },
   };
   const cfg = map[qualityPreset.value] || map.server_default;
   sendJson({
@@ -736,6 +764,7 @@ function pushQualityConfig() {
     fps: Math.min(cfg.fps,streamPolicy.value.max_fps),
     quality: Math.min(cfg.quality,streamPolicy.value.max_quality),
     scale: cfg.scale,
+    ...(cfg.bitrate_mbps!==undefined?{bitrate_mbps:cfg.bitrate_mbps}:{}),
   });
 }
 
@@ -824,15 +853,26 @@ function toggleFullscreen() {
 }
 
 function rtcFrameRecent(){return pc!==null&&lastP2pReceivedAt!==null&&performance.now()-lastP2pReceivedAt<1500;}
+function offerFrame(frame:Omit<VideoFrame,'receivedAt'>){
+  if(disposed||terminalReason||(frame.source==='rtc'&&frame.peer!==pc)||frame.blob.size>16*1024*1024||(frame.source==='ws'&&rtcFrameRecent()))return;
+  if(sampleSource!==null&&sampleSource!==frame.source){resetFrameWindow();adaptive.resetSamples();}
+  sampleSource=frame.source;frameWindow.arrival(frame.blob.size);
+  const next={...frame,receivedAt:performance.now()};
+  if(rendering){if(pendingFrame)frameWindow.replace();pendingFrame=next;return;}
+  void renderFrame(next);
+}
+let lastDrawAt=-Infinity;
 async function renderFrame(frame: VideoFrame) {
   if (disposed || terminalReason || (frame.source==='rtc'&&frame.peer!==pc)) return;
   if (frame.blob.size > 16 * 1024 * 1024) return;
   if (frame.source==='ws'&&rtcFrameRecent())return;
-  if (rendering) { pendingFrame = frame; return; }
   rendering = true;
   try {
     const bmp = await createImageBitmap(frame.blob);
     const canvas = canvasRef.value;
+    // If decoding became slow, discard a stale decoded frame only when a newer
+    // frame is waiting and we painted recently; never starve low-FPS viewers.
+    if(pendingFrame&&pendingFrame.source===frame.source&&performance.now()-frame.receivedAt>250&&performance.now()-lastDrawAt<200){frameWindow.replace();bmp.close();return;}
     if (canvas && !disposed && !terminalReason && (frame.source==='rtc'?frame.peer===pc:!rtcFrameRecent())) {
       if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
         canvas.width = bmp.width;
@@ -852,7 +892,7 @@ async function renderFrame(frame: VideoFrame) {
         }
         connecting.value = false;
         statusText.value = '';
-        fpsCounter += 1;
+        fpsCounter += 1;lastDrawAt=performance.now();frameWindow.draw();
       }
     }
     bmp.close();
@@ -866,7 +906,7 @@ async function renderFrame(frame: VideoFrame) {
   }
 }
 
-function onVisibilityChange(){if(document.hidden){releaseInputs();if(touchControls.value){emit('toast','移动端离开前台，已结束远控');emit('close')}}}
+function onVisibilityChange(){resetFrameWindow();adaptive.resetSamples();if(document.hidden){releaseInputs();if(touchControls.value){emit('toast','移动端离开前台，已结束远控');emit('close')}}}
 onMounted(async () => {
   window.addEventListener('blur',releaseInputs);
   document.addEventListener('visibilitychange',onVisibilityChange);
@@ -899,6 +939,14 @@ onMounted(async () => {
       const now=performance.now(),seconds=(now-lastFpsSample)/1000;
       fps.value=seconds>0?Math.round(fpsCounter/seconds):0;
       fpsCounter=0;lastFpsSample=now;
+      if(!sampleAt)sampleAt=now;
+      if(now-sampleAt>=1950){
+        const sample=frameWindow.take((now-sampleAt)/1000);sampleAt=now;
+        videoMbps.value=sample.received||videoSource.value!=='none'?sample.mbps:null;
+        if(sessionReady&&!disposed&&!terminalReason&&!document.hidden&&viewerCount.value===1&&adaptiveSupported.value&&qualityPreset.value==='server_default'){
+          const target=adaptive.observe(sample);if(target)sendAdaptiveTarget(target);
+        }else adaptive.resetSamples();
+      }
     },1000);
   };
 
@@ -907,7 +955,7 @@ onMounted(async () => {
     if (ev.data instanceof Blob) {
       // Mixed transport hosts may send duplicate relay frames. Prefer completed RTC frames.
       if(rtcFrameRecent())return;
-      void renderFrame({blob:ev.data,source:'ws'});
+      offerFrame({blob:ev.data,source:'ws'});
       return;
     }
     try {
@@ -922,11 +970,15 @@ onMounted(async () => {
         applyStreamPolicy(msg.policy);pushQualityConfig();
       } else if (msg.type === 'session_ready') {
         applyStreamPolicy(msg.stream_policy);
+        sessionReady=true;adaptiveSupported.value=msg.adaptive_video===true;viewerCount.value=Number.isInteger(msg.viewer_count)?Math.max(0,msg.viewer_count):0;
         monitors.value = msg.monitors || [];
         statusText.value = '握手成功，正在加载远程桌面画面...';
         pushQualityConfig();
         void startP2pHandshake(msg.ice_servers || []);
         if (props.openFiles && !androidShell) requestFileList('.');
+      } else if (msg.type === 'viewer_count' && adaptiveSupported.value && Number.isInteger(msg.viewer_count)) {
+        const previous=viewerCount.value;viewerCount.value=Math.max(0,msg.viewer_count);
+        if(previous!==viewerCount.value&&qualityPreset.value==='server_default')pushQualityConfig();
       } else if (msg.type === 'p2p_answer' && msg.sdp && pc) {
         const peer=pc;
         peer.setRemoteDescription({type:'answer',sdp:msg.sdp})
@@ -981,7 +1033,7 @@ onMounted(async () => {
   ws.onclose = () => {
     releaseInputs();
     closeP2p('closed');
-    wsRttMs.value=null;pingSent=null;
+    wsRttMs.value=null;pingSent=null;sessionReady=false;adaptiveTarget.value=null;videoMbps.value=null;
     if (pingTimer!==undefined) clearInterval(pingTimer);
     if (p2pTimer!==undefined) clearInterval(p2pTimer);
     if (fpsTimer!==undefined) clearInterval(fpsTimer);
@@ -1047,6 +1099,7 @@ onUnmounted(() => {
   font-size: 12px;
 }
 .hud-mini {
+  max-width:100%;box-sizing:border-box;flex-wrap:wrap;justify-content:center;
   cursor: pointer;
 }
 .hud-stat {
@@ -1242,5 +1295,5 @@ onUnmounted(() => {
 .touch-toolbar .hud-action,.mobile-text-actions .hud-action{min-height:42px;font-size:13px;border-radius:10px}
 .mobile-text-panel{position:fixed;z-index:1620;bottom:110px;left:12px;right:12px;max-width:520px;max-height:55dvh;overflow-y:auto;margin:auto;background:#172232;color:#fff;padding:14px;border:1px solid #617085;border-radius:15px;display:flex;flex-direction:column;gap:9px}
 .mobile-text-panel textarea{font:inherit;resize:vertical;min-height:78px;padding:10px;border-radius:10px}.mobile-text-actions{display:flex;gap:7px;flex-wrap:wrap}.mobile-text-panel small{color:#c7d1df}
-@media(max-width:850px),(pointer:coarse){.hud-wrap{left:8px;right:8px;transform:none;align-items:stretch;top:max(8px,env(safe-area-inset-top))}.hud-bar,.shortcut-bar{width:100%;max-width:100%;overflow-x:auto;flex-wrap:nowrap;border-radius:14px;white-space:nowrap;scrollbar-width:thin}.hud-action,.hud-sel{flex-shrink:0;min-height:36px}.hud-stat{flex-shrink:0}.hud-mini{align-self:center}.stage{padding:52px 0 0;min-height:0;box-sizing:border-box}.file-drawer{max-width:100vw!important;width:min(440px,100vw)!important}}
+@media(max-width:850px),(pointer:coarse){.hud-wrap{left:8px;right:8px;transform:none;align-items:stretch;top:max(8px,env(safe-area-inset-top))}.hud-bar,.shortcut-bar{width:100%;max-width:100%;overflow-x:auto;flex-wrap:nowrap;border-radius:14px;white-space:nowrap;scrollbar-width:thin}.hud-action,.hud-sel{flex-shrink:0;min-height:36px}.hud-stat{flex-shrink:0}.hud-mini{align-self:center}.hud-bar .hud-action.quit{order:-1;position:sticky;left:0;z-index:2}.stage{padding:52px 0 0;min-height:0;box-sizing:border-box}.file-drawer{max-width:100vw!important;width:min(440px,100vw)!important}}
 </style>

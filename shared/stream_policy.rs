@@ -18,6 +18,10 @@ impl StreamPolicy{
         (fps.clamp(10,p.max_fps as u64) as u32,quality.clamp(35,p.max_quality as u64) as u8,
          if scale.is_finite(){(scale*100.0).round().clamp(30.0,100.0) as u8}else{100})
     }
+    /// A viewer can lower, but never raise, the administrator's encoded-payload budget.
+    pub fn with_target_bitrate(mut self,requested:u64)->Self{
+        self=self.normalized();self.max_bitrate_mbps=requested.clamp(1,self.max_bitrate_mbps as u64) as u32;self
+    }
     pub fn bytes_per_second(self)->u64{self.normalized().max_bitrate_mbps as u64*125_000}
     pub fn target_frame_bytes(self,fps:u32)->u64{self.bytes_per_second()/fps.max(1) as u64}
     pub fn interval_ms(self,fps:u32,bytes:usize)->u64{
@@ -32,6 +36,14 @@ mod tests{
         assert_eq!((p.default_fps,p.default_quality,p.max_bitrate_mbps),(30,70,1));
         assert_eq!(p.request(u64::MAX,u64::MAX,0.01),(30,70,30));
         assert_eq!(p.request(0,0,f64::NAN),(10,35,100));
+    }
+    #[test]fn receiver_budget_is_clamped_to_admin_limit(){
+        let p=StreamPolicy{max_bitrate_mbps:9,..Default::default()};
+        assert_eq!(p.with_target_bitrate(0).max_bitrate_mbps,1);
+        assert_eq!(p.with_target_bitrate(u64::MAX).max_bitrate_mbps,9);
+        let slow=p.with_target_bitrate(2);
+        assert_eq!(slow.target_frame_bytes(20),12_500);
+        assert_eq!(slow.interval_ms(20,50_000),200);
     }
     #[test]fn payload_interval_never_faster_than_fps_or_budget(){
         let p=StreamPolicy{max_bitrate_mbps:2,..Default::default()};
