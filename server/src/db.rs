@@ -14,6 +14,14 @@ pub struct DeviceRecord {
     pub access_password:String,pub monitors_json:String,pub last_ip:String,pub last_seen:String,
 }
 
+/// A host-only authorization record. Contains only a digest of the opaque secret, never the secret.
+/// Deliberately not Debug or Serializable; must never enter admin/list/API output or logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostGrantRecord {
+    pub device_id:String, pub owner_id:i64, pub auth_epoch:i64, pub grant_id:String,
+    pub token_hash:String, pub generation:String, pub expires_at:i64,
+}
+
 // Do not derive Debug for database credentials or unredacted snapshots.
 #[derive(Clone)]
 pub struct Database { pool:AnyPool, kind:DbKind }
@@ -25,11 +33,11 @@ impl DbKind {
 }
 // Snapshots are used only in-process during a maintenance migration; never serialize them to HTTP.
 #[derive(PartialEq,Eq)]
-struct Snapshot { users:Vec<(UserRecord,String)>, devices:Vec<DeviceRecord>, audit:Vec<AuditRecord> }
+struct Snapshot { users:Vec<(UserRecord,String)>, devices:Vec<DeviceRecord>, audit:Vec<AuditRecord>, host_grants:Vec<HostGrantRecord> }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize)]
 pub struct AuditRecord {pub id:i64,pub actor_id:i64,pub action:String,pub target:String,pub session_id:String,pub created_at:String}
 #[derive(Debug,Clone,Serialize,PartialEq,Eq)]
-pub struct MigrationReport {pub source:String,pub target:String,pub users:usize,pub devices:usize,pub audit_events:usize,pub verified:bool}
+pub struct MigrationReport {pub source:String,pub target:String,pub users:usize,pub devices:usize,pub audit_events:usize,pub host_grants:usize,pub verified:bool}
 fn failure(msg:&'static str)->impl FnOnce(sqlx::Error)->String{move |_|msg.to_owned()}
 
 fn sqlite_url(path:&str)->Result<String,String>{
@@ -129,6 +137,12 @@ impl Database {
         }
         sqlx::query(u).execute(&self.pool).await.map_err(failure("用户表初始化失败"))?;
         sqlx::query(d).execute(&self.pool).await.map_err(failure("设备表初始化失败"))?;
+        let grants=match self.kind{
+            DbKind::Sqlite=>"CREATE TABLE IF NOT EXISTS host_grants(device_id VARCHAR(191) PRIMARY KEY,owner_id BIGINT NOT NULL,auth_epoch BIGINT NOT NULL,grant_id VARCHAR(36) NOT NULL UNIQUE,token_hash VARCHAR(64) NOT NULL UNIQUE,generation VARCHAR(32) NOT NULL,expires_at BIGINT NOT NULL)",
+            DbKind::Postgres=>"CREATE TABLE IF NOT EXISTS host_grants(device_id VARCHAR(191) PRIMARY KEY,owner_id BIGINT NOT NULL,auth_epoch BIGINT NOT NULL,grant_id VARCHAR(36) NOT NULL UNIQUE,token_hash VARCHAR(64) NOT NULL UNIQUE,generation VARCHAR(32) NOT NULL,expires_at BIGINT NOT NULL)",
+            DbKind::MySql=>"CREATE TABLE IF NOT EXISTS host_grants(device_id VARCHAR(191) COLLATE utf8mb4_bin PRIMARY KEY,owner_id BIGINT NOT NULL,auth_epoch BIGINT NOT NULL,grant_id VARCHAR(36) NOT NULL UNIQUE,token_hash VARCHAR(64) NOT NULL UNIQUE,generation VARCHAR(32) NOT NULL,expires_at BIGINT NOT NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        };
+        sqlx::query(grants).execute(&self.pool).await.map_err(failure("设备授权表初始化失败"))?;
         let audit=match self.kind{
             DbKind::Sqlite=>"CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT,actor_id BIGINT NOT NULL,action VARCHAR(48) NOT NULL,target VARCHAR(191) NOT NULL,session_id VARCHAR(36) NOT NULL,created_at VARCHAR(40) NOT NULL)",
             DbKind::Postgres=>"CREATE TABLE IF NOT EXISTS audit_events(id BIGSERIAL PRIMARY KEY,actor_id BIGINT NOT NULL,action VARCHAR(48) NOT NULL,target VARCHAR(191) NOT NULL,session_id VARCHAR(36) NOT NULL,created_at VARCHAR(40) NOT NULL)",
@@ -179,6 +193,9 @@ impl Database {
             sqlx::query(&q).bind(next).bind(id).bind(expected).execute(&mut *tx).await
         }.map_err(failure("账号管理操作失败"))?;
         if result.rows_affected()!=1{return Err("账号状态已经变化或不是普通用户".into())}
+        // Password reset/disable/enable must retire every existing device grant in the same transaction.
+        let revoke=self.sql("DELETE FROM host_grants WHERE owner_id=?");
+        sqlx::query(&revoke).bind(id).execute(&mut *tx).await.map_err(failure("撤销设备授权失败"))?;
         self.append_event_tx(&mut tx,actor,action,&id.to_string(),"").await?;
         tx.commit().await.map_err(failure("账户管理事务提交失败"))?;Ok(())
     }
@@ -224,12 +241,74 @@ impl Database {
         }Ok(())
     }
     pub async fn delete_device(&self,id:&str)->Result<(),String>{
+        let mut tx=self.pool.begin().await.map_err(failure("删除设备事务失败"))?;
         let q=self.sql("DELETE FROM devices WHERE device_id=?");
-        sqlx::query(&q).bind(id).execute(&self.pool).await.map_err(failure("删除设备失败"))?;Ok(())
+        sqlx::query(&q).bind(id).execute(&mut *tx).await.map_err(failure("删除设备失败"))?;
+        let q=self.sql("DELETE FROM host_grants WHERE device_id=?");
+        sqlx::query(&q).bind(id).execute(&mut *tx).await.map_err(failure("撤销已删除设备授权失败"))?;
+        tx.commit().await.map_err(failure("删除设备事务提交失败"))?;Ok(())
+    }
+    /// Lock and verify the account and enrolled device inside the grant mutation transaction.
+    async fn lock_grant_owner(&self,tx:&mut Transaction<'_,Any>,device_id:&str,owner:i64,epoch:i64)->Result<(),String>{
+        if epoch<0{return Err("账号授权无效".into())}
+        let q=self.sql(if self.kind==DbKind::Sqlite{"SELECT auth_epoch FROM users WHERE id=? AND role IN ('admin','user')"}else{"SELECT auth_epoch FROM users WHERE id=? AND role IN ('admin','user') FOR UPDATE"});
+        let account=sqlx::query(&q).bind(owner).fetch_optional(&mut **tx).await.map_err(failure("账号授权检查失败"))?;
+        if account.and_then(|r|r.try_get::<i64,_>("auth_epoch").ok())!=Some(epoch){return Err("账号授权状态已经变化".into())}
+        let q=self.sql(if self.kind==DbKind::Sqlite{"SELECT owner_id FROM devices WHERE device_id=?"}else{"SELECT owner_id FROM devices WHERE device_id=? FOR UPDATE"});
+        let device=sqlx::query(&q).bind(device_id).fetch_optional(&mut **tx).await.map_err(failure("设备归属检查失败"))?;
+        if device.and_then(|r|r.try_get::<Option<i64>,_>("owner_id").ok().flatten())!=Some(owner){return Err("仅设备所属账号可管理本机授权".into())}
+        Ok(())
+    }
+    /// At most one persistent authorization per device. Replacement makes every prior secret invalid.
+    pub async fn issue_host_grant(&self,g:&HostGrantRecord)->Result<(),String>{
+        let valid_hex=|s:&str,n:usize|s.len()==n&&s.bytes().all(|c|c.is_ascii_digit()||matches!(c,b'a'..=b'f'));
+        let now=Utc::now().timestamp();
+        if g.device_id.is_empty()||g.device_id.chars().count()>191||uuid::Uuid::parse_str(&g.grant_id).is_err()||
+            !valid_hex(&g.token_hash,64)||!valid_hex(&g.generation,32)||g.expires_at<=now||g.expires_at>now+30*24*60*60{
+            return Err("设备授权字段无效".into())
+        }
+        let mut tx=self.pool.begin().await.map_err(failure("设备授权事务启动失败"))?;
+        self.lock_grant_owner(&mut tx,&g.device_id,g.owner_id,g.auth_epoch).await?;
+        let q=self.sql("DELETE FROM host_grants WHERE device_id=?");
+        sqlx::query(&q).bind(&g.device_id).execute(&mut *tx).await.map_err(failure("旧设备授权撤销失败"))?;
+        let q=self.sql("INSERT INTO host_grants(device_id,owner_id,auth_epoch,grant_id,token_hash,generation,expires_at) VALUES (?,?,?,?,?,?,?)");
+        sqlx::query(&q).bind(&g.device_id).bind(g.owner_id).bind(g.auth_epoch).bind(&g.grant_id).bind(&g.token_hash).bind(&g.generation).bind(g.expires_at)
+            .execute(&mut *tx).await.map_err(failure("设备授权保存失败"))?;
+        self.append_event_tx(&mut tx,g.owner_id,"host_grant_issued",&g.device_id,"").await?;
+        tx.commit().await.map_err(failure("设备授权事务提交失败"))?;Ok(())
+    }
+    pub async fn find_current_host_grant(&self,device_id:&str,digest:&str,generation:&str,now:i64)->Result<Option<HostGrantRecord>,String>{
+        let q=self.sql("SELECT g.device_id,g.owner_id,g.auth_epoch,g.grant_id,g.token_hash,g.generation,g.expires_at FROM host_grants g INNER JOIN devices d ON d.device_id=g.device_id AND d.owner_id=g.owner_id INNER JOIN users u ON u.id=g.owner_id AND u.auth_epoch=g.auth_epoch WHERE g.device_id=? AND g.token_hash=? AND g.generation=? AND g.expires_at>? AND u.auth_epoch>=0 AND u.role IN ('admin','user')");
+        sqlx::query(&q).bind(device_id).bind(digest).bind(generation).bind(now).fetch_optional(&self.pool).await.map_err(failure("设备授权校验失败"))?
+            .map(host_grant_row).transpose().map_err(failure("设备授权记录无效"))
+    }
+    /// Grant connections can update an existing device's presence, never re-enroll/delegate.
+    pub async fn update_granted_device(&self,g:&HostGrantRecord,device:&DeviceRecord)->Result<(),String>{
+        if device.device_id!=g.device_id||device.owner_id!=Some(g.owner_id){return Err("设备授权范围不匹配".into())}
+        let q=self.sql("UPDATE devices SET name=?,os=?,access_password='',monitors_json=?,last_ip=?,last_seen=? WHERE device_id=? AND owner_id=? AND EXISTS (SELECT 1 FROM host_grants g INNER JOIN users u ON u.id=g.owner_id AND u.auth_epoch=g.auth_epoch WHERE g.device_id=? AND g.owner_id=? AND g.auth_epoch=? AND g.grant_id=? AND g.token_hash=? AND g.generation=? AND g.expires_at>? AND u.auth_epoch>=0 AND u.role IN ('admin','user'))");
+        let result=sqlx::query(&q).bind(&device.name).bind(&device.os).bind(&device.monitors_json).bind(&device.last_ip).bind(&device.last_seen)
+            .bind(&g.device_id).bind(g.owner_id).bind(&g.device_id).bind(g.owner_id).bind(g.auth_epoch).bind(&g.grant_id).bind(&g.token_hash)
+            .bind(&g.generation).bind(Utc::now().timestamp()).execute(&self.pool).await.map_err(failure("专用设备状态更新失败"))?;
+        if result.rows_affected()!=1{return Err("设备授权已失效或设备不存在".into())}Ok(())
+    }
+    pub async fn revoke_host_grant(&self,device_id:&str,owner:i64,epoch:i64,expected_id:Option<&str>)->Result<Option<String>,String>{
+        let mut tx=self.pool.begin().await.map_err(failure("撤销事务启动失败"))?;
+        self.lock_grant_owner(&mut tx,device_id,owner,epoch).await?;
+        let q=self.sql("SELECT grant_id FROM host_grants WHERE device_id=? AND owner_id=?");
+        let row=sqlx::query(&q).bind(device_id).bind(owner).fetch_optional(&mut *tx).await.map_err(failure("读取待撤销授权失败"))?;
+        let id=row.map(|r|text_col(&r,"grant_id")).transpose().map_err(failure("设备授权记录无效"))?;
+        if let Some(id)=id.as_deref(){
+            if expected_id.is_some_and(|expected|expected!=id){return Err("设备授权已变化，拒绝撤销其他授权".into())}
+            let q=self.sql("DELETE FROM host_grants WHERE device_id=? AND owner_id=? AND grant_id=?");
+            let result=sqlx::query(&q).bind(device_id).bind(owner).bind(id).execute(&mut *tx).await.map_err(failure("撤销设备授权失败"))?;
+            if result.rows_affected()!=1{return Err("设备授权已变化".into())}
+            self.append_event_tx(&mut tx,owner,"host_grant_revoked",device_id,"").await?;
+        }
+        tx.commit().await.map_err(failure("撤销事务提交失败"))?;Ok(id)
     }
     // Only fixed action names and bounded IDs are recorded. No payloads, credentials or remote content.
     async fn append_event_tx(&self,tx:&mut Transaction<'_,Any>,actor:i64,action:&'static str,target:&str,session:&str)->Result<(),String>{
-        if !matches!(action,"account_created"|"account_disabled"|"account_enabled"|"account_password_reset"|"config_change_requested"|"database_migration_requested"|"update_requested"|"control_connected"|"control_disconnected")||target.chars().count()>191||session.len()>36{return Err("审计字段无效".into())}
+        if !matches!(action,"account_created"|"account_disabled"|"account_enabled"|"account_password_reset"|"config_change_requested"|"database_migration_requested"|"update_requested"|"control_connected"|"control_disconnected"|"host_grant_issued"|"host_grant_revoked")||target.chars().count()>191||session.len()>36{return Err("审计字段无效".into())}
         let q=self.sql("INSERT INTO audit_events(actor_id,action,target,session_id,created_at) VALUES (?,?,?,?,?)");
         sqlx::query(&q).bind(actor).bind(action).bind(target).bind(session).bind(Utc::now().to_rfc3339()).execute(&mut **tx).await.map_err(failure("审计记录保存失败"))?;Ok(())
     }
@@ -257,20 +336,22 @@ impl Database {
     /// Maintenance-only. Destination may contain schema but no user or device data.
     pub async fn migration_plan(&self,target:&Database)->Result<MigrationReport,String>{
         let src=self.snapshot().await?;let dst=target.snapshot().await?;
-        if !dst.users.is_empty()||!dst.devices.is_empty()||!dst.audit.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
-        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),audit_events:src.audit.len(),verified:false})
+        if !dst.users.is_empty()||!dst.devices.is_empty()||!dst.audit.is_empty()||!dst.host_grants.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
+        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),audit_events:src.audit.len(),host_grants:src.host_grants.len(),verified:false})
     }
     pub async fn migrate_to(&self,target:&Database)->Result<MigrationReport,String>{
         let src=self.snapshot().await?;
         let mut tx=target.pool.begin().await.map_err(failure("目标事务启动失败"))?;
         let dst=snapshot_tx(&mut tx).await?;
-        if !dst.users.is_empty()||!dst.devices.is_empty()||!dst.audit.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
+        if !dst.users.is_empty()||!dst.devices.is_empty()||!dst.audit.is_empty()||!dst.host_grants.is_empty(){return Err("目标库已存在数据，拒绝覆盖".into())}
         let uq=target.sql("INSERT INTO users(id,username,password_hash,role,created_at,auth_epoch) VALUES (?,?,?,?,?,?)");
         for (u,hash) in &src.users{sqlx::query(&uq).bind(u.id).bind(&u.username).bind(hash).bind(&u.role).bind(&u.created_at).bind(u.auth_epoch).execute(&mut *tx).await.map_err(failure("目标用户数据迁移失败，事务未提交"))?;}
         let dq=target.sql("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES (?,?,?,?,?,?,?,?,?)");
         for d in &src.devices{sqlx::query(&dq).bind(&d.device_id).bind(d.owner_id).bind(&d.name).bind(&d.remark).bind(&d.os).bind(&d.access_password).bind(&d.monitors_json).bind(&d.last_ip).bind(&d.last_seen).execute(&mut *tx).await.map_err(failure("目标设备数据迁移失败，事务未提交"))?;}
         let aq=target.sql("INSERT INTO audit_events(id,actor_id,action,target,session_id,created_at) VALUES (?,?,?,?,?,?)");
         for a in &src.audit{sqlx::query(&aq).bind(a.id).bind(a.actor_id).bind(&a.action).bind(&a.target).bind(&a.session_id).bind(&a.created_at).execute(&mut *tx).await.map_err(failure("审计记录迁移失败，事务未提交"))?;}
+        let gq=target.sql("INSERT INTO host_grants(device_id,owner_id,auth_epoch,grant_id,token_hash,generation,expires_at) VALUES (?,?,?,?,?,?,?)");
+        for g in &src.host_grants{sqlx::query(&gq).bind(&g.device_id).bind(g.owner_id).bind(g.auth_epoch).bind(&g.grant_id).bind(&g.token_hash).bind(&g.generation).bind(g.expires_at).execute(&mut *tx).await.map_err(failure("目标设备授权迁移失败，事务未提交"))?;}
         let readback=snapshot_tx(&mut tx).await?;
         if readback!=src{return Err("迁移逐项一致性校验失败，事务未提交".into())}
         if target.kind==DbKind::Postgres&&!src.users.is_empty(){
@@ -282,7 +363,7 @@ impl Database {
         tx.commit().await.map_err(failure("目标数据提交失败，未切换数据库"))?;
         if target.snapshot().await?!=src{return Err("目标提交后复核失败，未切换数据库".into())}
         if self.snapshot().await?!=src{return Err("迁移期间源库发生变化，未切换数据库".into())}
-        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),audit_events:src.audit.len(),verified:true})
+        Ok(MigrationReport{source:self.kind.as_str().into(),target:target.kind.as_str().into(),users:src.users.len(),devices:src.devices.len(),audit_events:src.audit.len(),host_grants:src.host_grants.len(),verified:true})
     }
 }
 const DEVICE_COLUMNS:&str="SELECT device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen FROM devices";
@@ -299,6 +380,7 @@ fn text_col(row:&AnyRow,col:&str)->Result<String,sqlx::Error>{
 }
 fn user_row(r:AnyRow)->Result<UserRecord,sqlx::Error>{Ok(UserRecord{id:r.try_get("id")?,username:text_col(&r,"username")?,role:text_col(&r,"role")?,created_at:text_col(&r,"created_at")?,auth_epoch:r.try_get("auth_epoch")?})}
 fn device_row(r:AnyRow)->Result<DeviceRecord,sqlx::Error>{Ok(DeviceRecord{device_id:text_col(&r,"device_id")?,owner_id:r.try_get("owner_id")?,name:text_col(&r,"name")?,remark:text_col(&r,"remark")?,os:text_col(&r,"os")?,access_password:text_col(&r,"access_password")?,monitors_json:text_col(&r,"monitors_json")?,last_ip:text_col(&r,"last_ip")?,last_seen:text_col(&r,"last_seen")?})}
+fn host_grant_row(r:AnyRow)->Result<HostGrantRecord,sqlx::Error>{Ok(HostGrantRecord{device_id:text_col(&r,"device_id")?,owner_id:r.try_get("owner_id")?,auth_epoch:r.try_get("auth_epoch")?,grant_id:text_col(&r,"grant_id")?,token_hash:text_col(&r,"token_hash")?,generation:text_col(&r,"generation")?,expires_at:r.try_get("expires_at")?})}
 fn audit_row(r:AnyRow)->Result<AuditRecord,sqlx::Error>{Ok(AuditRecord{id:r.try_get("id")?,actor_id:r.try_get("actor_id")?,action:text_col(&r,"action")?,target:text_col(&r,"target")?,session_id:text_col(&r,"session_id")?,created_at:text_col(&r,"created_at")?})}
 async fn snapshot_tx(tx:&mut Transaction<'_,Any>)->Result<Snapshot,String>{
     let mut users=Vec::new();
@@ -308,7 +390,9 @@ async fn snapshot_tx(tx:&mut Transaction<'_,Any>)->Result<Snapshot,String>{
     // Compare one deterministic Rust ordering even when database collations differ.
     devices.sort_by(|a,b|a.device_id.cmp(&b.device_id));users.sort_by_key(|(u,_)|u.id);
     let audit=sqlx::query("SELECT id,actor_id,action,target,session_id,created_at FROM audit_events ORDER BY id").fetch_all(&mut **tx).await.map_err(failure("审计快照读取失败"))?.into_iter().map(audit_row).collect::<Result<Vec<_>,_>>().map_err(failure("审计快照格式错误"))?;
-    Ok(Snapshot{users,devices,audit})
+    let mut host_grants=sqlx::query("SELECT device_id,owner_id,auth_epoch,grant_id,token_hash,generation,expires_at FROM host_grants ORDER BY device_id").fetch_all(&mut **tx).await.map_err(failure("设备授权快照读取失败"))?.into_iter().map(host_grant_row).collect::<Result<Vec<_>,_>>().map_err(failure("设备授权快照无效"))?;
+    host_grants.sort_by(|a,b|a.device_id.cmp(&b.device_id));
+    Ok(Snapshot{users,devices,audit,host_grants})
 }
 #[cfg(test)]
 mod tests{
@@ -326,11 +410,46 @@ mod tests{
         assert_eq!(db.audit_page(Some(page[0].id),1).await.unwrap()[0].action,"account_created");
         (owner,dev)
     }
+    fn fixture_grant(device_id:&str,owner:i64,epoch:i64)->HostGrantRecord{
+        HostGrantRecord{device_id:device_id.into(),owner_id:owner,auth_epoch:epoch,grant_id:uuid::Uuid::new_v4().to_string(),token_hash:"a".repeat(64),generation:"b".repeat(32),expires_at:Utc::now().timestamp()+3600}
+    }
+    #[tokio::test]async fn host_scope_replacement_revocation_and_account_epoch(){
+        let db=Database::open(":memory:").await.unwrap();let (_owner,base)=populate(&db).await;
+        let user=db.create_user("grant-owner","hash","user").await.unwrap();
+        let mut device=base.clone();device.device_id="grant-device".into();device.owner_id=Some(user.id);db.upsert_device(&device).await.unwrap();
+        let mut g=fixture_grant(&device.device_id,user.id,0);
+        let mut forged=g.clone();forged.owner_id=1;assert!(db.issue_host_grant(&forged).await.is_err());
+        db.issue_host_grant(&g).await.unwrap();
+        let find=|id:&str,digest:&str,generation:&str| (id.to_owned(),digest.to_owned(),generation.to_owned());
+        let now=Utc::now().timestamp();
+        for (id,digest,generation) in [find("wrong",&g.token_hash,&g.generation),find(&device.device_id,&"f".repeat(64),&g.generation),find(&device.device_id,&g.token_hash,&"c".repeat(32))]{
+            assert!(db.find_current_host_grant(&id,&digest,&generation,now).await.unwrap().is_none());
+        }
+        assert!(db.find_current_host_grant(&g.device_id,&g.token_hash,&g.generation,g.expires_at).await.unwrap().is_none());
+        assert_eq!(db.find_current_host_grant(&g.device_id,&g.token_hash,&g.generation,now).await.unwrap().unwrap().grant_id,g.grant_id);
+        let old=g.clone();g.grant_id=uuid::Uuid::new_v4().to_string();g.token_hash="c".repeat(64);db.issue_host_grant(&g).await.unwrap();
+        assert!(db.find_current_host_grant(&old.device_id,&old.token_hash,&old.generation,now).await.unwrap().is_none());
+        assert!(db.revoke_host_grant(&g.device_id,user.id,0,Some(&old.grant_id)).await.is_err());
+        assert!(db.revoke_host_grant(&g.device_id,1,0,None).await.is_err());
+        assert_eq!(db.revoke_host_grant(&g.device_id,user.id,0,Some(&g.grant_id)).await.unwrap(),Some(g.grant_id.clone()));
+        assert!(db.find_current_host_grant(&g.device_id,&g.token_hash,&g.generation,now).await.unwrap().is_none());
+        db.issue_host_grant(&g).await.unwrap();
+        db.admin_account_policy(1,user.id,0,-1,None,"account_disabled").await.unwrap();
+        assert!(db.find_current_host_grant(&g.device_id,&g.token_hash,&g.generation,now).await.unwrap().is_none());
+        db.admin_account_policy(1,user.id,-1,2,None,"account_enabled").await.unwrap();
+        assert!(db.find_current_host_grant(&g.device_id,&g.token_hash,&g.generation,now).await.unwrap().is_none());
+        assert!(db.issue_host_grant(&g).await.is_err());
+        g.auth_epoch=2;db.issue_host_grant(&g).await.unwrap();
+        db.delete_device(&g.device_id).await.unwrap();db.upsert_device(&device).await.unwrap();
+        assert!(db.find_current_host_grant(&g.device_id,&g.token_hash,&g.generation,now).await.unwrap().is_none());
+    }
     #[tokio::test]async fn sqlite_lifecycle_and_migration(){
         let src=Database::open(":memory:").await.unwrap();let (owner,dev)=populate(&src).await;
+        let grant=fixture_grant(&dev.device_id,owner.id,owner.auth_epoch);src.issue_host_grant(&grant).await.unwrap();
         sqlx::query("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES ('legacy',NULL,'legacy','','Windows','unused','[]','','2026-01-01')").execute(&src.pool).await.unwrap();
         let target=Database::open(":memory:").await.unwrap();let plan=src.migration_plan(&target).await.unwrap();assert_eq!((plan.users,plan.devices),(2,2));
-        let report=src.migrate_to(&target).await.unwrap();assert!(report.verified);
+        let report=src.migrate_to(&target).await.unwrap();assert!(report.verified);assert_eq!(report.host_grants,1);
+        assert!(target.find_current_host_grant(&grant.device_id,&grant.token_hash,&grant.generation,Utc::now().timestamp()).await.unwrap().is_some());
         assert_eq!(target.find_user_by_username("owner").await.unwrap().unwrap().password_hash,"test-hash");
         assert_eq!(target.find_user_by_username("other").await.unwrap().unwrap().auth_epoch,-1);
         assert_eq!(target.get_device(&dev.device_id).await.unwrap().unwrap().owner_id,Some(owner.id));
@@ -343,7 +462,8 @@ mod tests{
         for (kind,var) in [(DbKind::Postgres,"UULINK_TEST_POSTGRES_DSN"),(DbKind::MySql,"UULINK_TEST_MYSQL_DSN")]{
             let Ok(dsn)=std::env::var(var)else{assert!(!require,"external test DSN missing: {var}");continue};
             let target=Database::connect(kind,&dsn).await.unwrap();
-            let source=Database::open(":memory:").await.unwrap();populate(&source).await;
+            let source=Database::open(":memory:").await.unwrap();let (owner,dev)=populate(&source).await;
+            let grant=fixture_grant(&dev.device_id,owner.id,owner.auth_epoch);source.issue_host_grant(&grant).await.unwrap();
             sqlx::query("INSERT INTO devices(device_id,owner_id,name,remark,os,access_password,monitors_json,last_ip,last_seen) VALUES ('legacy',NULL,'legacy','','Windows','unused','[]','','2026-01-01')").execute(&source.pool).await.unwrap();
             assert!(source.migration_plan(&target).await.is_ok(),"dedicated empty test DB required");
             assert!(source.migrate_to(&target).await.unwrap_or_else(|e|panic!("{} migration failed: {e}",kind.as_str())).verified);
@@ -351,7 +471,8 @@ mod tests{
             assert_eq!(target.get_device("test-device").await.unwrap().unwrap().name,"中文设备");
             let returned=Database::open(":memory:").await.unwrap();assert!(target.migrate_to(&returned).await.unwrap().verified);
             let audit=target.audit_page(None,100).await.unwrap();assert_eq!(audit,returned.audit_page(None,100).await.unwrap());
-            assert_eq!(audit.len(),2);
+            assert_eq!(audit.len(),3);
+            for db in [&target,&returned]{assert!(db.find_current_host_grant(&grant.device_id,&grant.token_hash,&grant.generation,Utc::now().timestamp()).await.unwrap().is_some());}
             assert!(target.admin_create_user(1,"new","test").await.unwrap().id>2);
             assert!(target.audit_page(None,100).await.unwrap()[0].id>audit[0].id);
         }

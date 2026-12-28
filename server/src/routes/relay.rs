@@ -1,14 +1,16 @@
 use crate::auth::{can_control_device, authenticate_token, claims_current, AuthUser};
-use crate::db::DeviceRecord;
+use crate::db::{DeviceRecord,HostGrantRecord};
+use crate::host_grant::{GrantSession,HEADER_SCHEME,one_header,secret_digest,wait_revoked};
+use std::net::SocketAddr;
 use crate::state::{AppState, MonitorInfo, OnlineHost, ws_queue};
 use crate::realtime_queue::Delivery;
 use std::time::Duration;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        ConnectInfo, Path, Query, State,
     },
-    response::IntoResponse,
+    response::{IntoResponse,Response},
     Json,
     http::{HeaderMap,header,StatusCode},
 };
@@ -42,15 +44,32 @@ pub struct ControlQuery {
     pub password: String,
 }
 
+enum HostCredential{Account(String),Grant{digest:String,generation:String}}
 pub async fn ws_host(
     ws: WebSocketUpgrade,
     State(state): State<AppState>,
     Path(device_id): Path<String>,
-    Query(mut q): Query<HostQuery>,
+    Query(q): Query<HostQuery>,
+    peer:Option<ConnectInfo<SocketAddr>>,
     headers:HeaderMap,
-) -> impl IntoResponse {
-    if let Some(token)=headers.get(header::AUTHORIZATION).and_then(|h|h.to_str().ok()).and_then(|h|h.strip_prefix("Bearer ")){q.token=token.to_owned();}
-    ws.on_upgrade(move |socket| handle_host_socket(socket, state, device_id, q))
+) -> Response {
+    let auth=one_header(&headers,"authorization");
+    let credential=if let Some(secret)=auth.and_then(|s|s.strip_prefix(HEADER_SCHEME)){
+        // No query-string grant authentication, ambiguous credentials or insecure transport.
+        let Some(transport)=super::host_grants::trusted_transport(&state,peer.map(|c|c.0),&headers).await else{
+            return (StatusCode::FORBIDDEN,Json(json!({"error":"持久被控要求受信 HTTPS 连接"}))).into_response()
+        };
+        let Some(digest)=secret_digest(secret).filter(|_|q.token.is_empty()&&q.password.is_empty())else{
+            return (StatusCode::UNAUTHORIZED,Json(json!({"error":"设备授权无效"}))).into_response()
+        };
+        HostCredential::Grant{digest,generation:transport.generation}
+    }else if headers.contains_key(header::AUTHORIZATION){
+        let Some(token)=auth.and_then(|s|s.strip_prefix("Bearer "))else{
+            return (StatusCode::UNAUTHORIZED,Json(json!({"error":"账号授权无效"}))).into_response()
+        };
+        HostCredential::Account(token.to_owned())
+    }else{HostCredential::Account(q.token.clone())};
+    ws.on_upgrade(move |socket|handle_host_socket(socket,state,device_id,q,credential)).into_response()
 }
 
 async fn handle_host_socket(
@@ -58,6 +77,7 @@ async fn handle_host_socket(
     state: AppState,
     device_id: String,
     q: HostQuery,
+    credential:HostCredential,
 ) {
     let conn_id = Uuid::new_v4().to_string();
     let (mut ws_tx, mut ws_rx) = socket.split();
@@ -77,19 +97,23 @@ async fn handle_host_socket(
 
     let gate=state.update_gate.lock().await;
     if super::update::pending(){return;}
-    let Ok(claims) = authenticate_token(&state,q.token.trim()).await else {
-        let _ = ws_tx.send(Message::Text(json!({"type":"error","message":"请登录后登记设备"}).to_string())).await;
-        return;
+    let Ok(db)=state.require_db().await else{return};
+    let (owner,grant_record):(i64,Option<HostGrantRecord>)=match credential{
+        HostCredential::Account(token)=>match authenticate_token(&state,token.trim()).await{
+            Ok(claims)=>(claims.sub,None),
+            Err(_)=>{let _=ws_tx.send(Message::Text(json!({"type":"error","message":"请登录后登记设备"}).to_string())).await;return;}
+        },
+        HostCredential::Grant{digest,generation}=>match db.find_current_host_grant(&device_id,&digest,&generation,Utc::now().timestamp()).await{
+            Ok(Some(grant))=>(grant.owner_id,Some(grant)),
+            _=>{let _=ws_tx.send(Message::Text(json!({"type":"error","message":"设备授权无效、已撤销或已过期"}).to_string())).await;return;}
+        }
     };
     if state.hosts.contains_key(&device_id){
         let _=ws_tx.send(Message::Text(json!({"type":"error","message":"设备已有在线连接，请等待旧连接关闭后重试"}).to_string())).await;
         return;
     }
-    let Ok(db) = state.require_db().await else {
-        return;
-    };
-    let owner_id = Some(claims.sub);
-    let enrollment = db.upsert_device(&DeviceRecord {
+    let owner_id=Some(owner);
+    let device=DeviceRecord {
         device_id: device_id.clone(),
         owner_id,
         name: host_name.clone(),
@@ -99,12 +123,17 @@ async fn handle_host_socket(
         monitors_json: "[]".to_string(),
         last_ip: String::new(),
         last_seen: Utc::now().to_rfc3339(),
-    }).await;
+    };
+    let enrollment=if let Some(grant)=grant_record.as_ref(){db.update_granted_device(grant,&device).await}else{db.upsert_device(&device).await};
     if enrollment.is_err() {
         let _ = ws_tx.send(Message::Text(json!({"type":"error","message":"设备登记失败或归属不匹配"}).to_string())).await;
         return;
     }
 
+    let grant_session=grant_record.as_ref().map(|g|GrantSession::new(g.grant_id.clone(),g.expires_at));
+    let mut grant_cancel=grant_session.as_ref().map(GrantSession::subscribe);
+    let mut grant_check=tokio::time::interval(Duration::from_secs(5));
+    grant_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     state.hosts.insert(
         device_id.clone(),
         OnlineHost {
@@ -116,6 +145,7 @@ async fn handle_host_socket(
             tx: tx.clone(),
             connected_at: Utc::now(),
             viewers: viewers.clone(),
+            grant_session:grant_session.clone(),
         },
     );
 
@@ -134,7 +164,21 @@ async fn handle_host_socket(
         }
     });
 
-    while let Some(Ok(msg)) = tokio::select! { message=ws_rx.next()=>message, _=&mut send_task=>None } {
+    loop{
+        let msg=tokio::select!{
+            biased;
+            _=wait_revoked(&mut grant_cancel)=>break,
+            _=grant_check.tick(),if grant_record.is_some()=>{
+                let valid=if let Some(g)=grant_record.as_ref(){
+                    matches!(tokio::time::timeout(Duration::from_secs(3),db.find_current_host_grant(&device_id,&g.token_hash,&g.generation,Utc::now().timestamp())).await,Ok(Ok(Some(current))) if current.grant_id==g.grant_id)
+                }else{false};
+                if !valid{break}continue
+            },
+            message=ws_rx.next()=>message,
+            _=&mut send_task=>None,
+        };
+        let Some(Ok(msg))=msg else{break};
+        if grant_session.as_ref().is_some_and(|s|!s.active()){break}
         match msg {
             Message::Binary(bin) => {
                 // One shared latest frame, not an unbounded per-viewer video queue.
@@ -152,7 +196,7 @@ async fn handle_host_socket(
                                     entry.monitors = list.clone();
                                 }
                                 if let Ok(db) = state.require_db().await {
-                                    let _ = db.upsert_device(&DeviceRecord {
+                                    let device=DeviceRecord {
                                         device_id: device_id.clone(),
                                         owner_id,
                                         name: host_name.clone(),
@@ -163,7 +207,10 @@ async fn handle_host_socket(
                                             .unwrap_or_else(|_| "[]".to_string()),
                                         last_ip: String::new(),
                                         last_seen: Utc::now().to_rfc3339(),
-                                    }).await;
+                                    };
+                                    if let Some(g)=grant_record.as_ref(){
+                                        if db.update_granted_device(g,&device).await.is_err(){break}
+                                    }else{let _=db.upsert_device(&device).await;}
                                 }
                             }
                         }
@@ -192,6 +239,7 @@ async fn handle_host_socket(
         }
     }
 
+    if let Some(session)=grant_session.as_ref(){session.cancel();}
     // 仅当在线表中仍是当前这条连接时才移除，防止旧连接断开误删新重连的主机！
     let removed = state
         .hosts
@@ -213,7 +261,9 @@ pub async fn issue_control_ticket(State(state):State<AppState>,AuthUser(claims):
     let db=state.require_db().await.map_err(|e|error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
     let device=db.get_device(&device_id).await.map_err(|e|error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
     if !can_control_device(&claims,device.as_ref())||!claims_current(&state,&claims).await{return Err(error(StatusCode::FORBIDDEN,"仅设备所属账号可申请远控连接"))}
-    if !state.hosts.contains_key(&device_id){return Err(error(StatusCode::NOT_FOUND,"设备不在线"))}
+    if !state.hosts.get(&device_id).is_some_and(|host|host.permits_control()){
+        return Err(error(StatusCode::NOT_FOUND,"设备不在线或本机授权已经失效"))
+    }
     let ticket=state.tickets.issue(&device_id,claims).map_err(|e|error(StatusCode::SERVICE_UNAVAILABLE,&e))?;
     Ok(([(header::CACHE_CONTROL,"no-store")],Json(json!({"ticket":ticket,"expires_in_secs":crate::tickets::TTL_SECONDS}))))
 }
@@ -248,6 +298,12 @@ async fn handle_control_socket(
             .await;
         return;
     };
+    if !host_ref.permits_control(){
+        drop(host_ref);
+        let _=ws_tx.send(Message::Text(json!({"type":"error","message":"本机设备授权已失效"}).to_string())).await;return;
+    }
+    let grant_session=host_ref.grant_session.clone();
+    let mut grant_cancel=grant_session.as_ref().map(GrantSession::subscribe);
     let host_tx = host_ref.tx.clone();
     let host_viewers = host_ref.viewers.clone();
     let host_monitors = host_ref.monitors.clone();
@@ -317,7 +373,8 @@ async fn handle_control_socket(
         }
     });
 
-    while let Some(Ok(msg)) = tokio::select! { message=ws_rx.next()=>message, _=&mut send_task=>None } {
+    while let Some(Ok(msg))=tokio::select!{biased;_=wait_revoked(&mut grant_cancel)=>None,message=ws_rx.next()=>message,_=&mut send_task=>None}{
+        if grant_session.as_ref().is_some_and(|s|!s.active()){break}
         match msg {
             Message::Text(txt) => {
                 if let Ok(mut val) = serde_json::from_str::<Value>(&txt) {

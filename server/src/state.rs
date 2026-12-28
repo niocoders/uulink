@@ -45,6 +45,10 @@ pub struct OnlineHost {
     pub connected_at: DateTime<Utc>,
     /// 当前正在操控该主机的控制端列表 (viewer_id -> tx)
     pub viewers: Arc<DashMap<String, WsSender>>,
+    pub grant_session:Option<crate::host_grant::GrantSession>,
+}
+impl OnlineHost {
+    pub fn permits_control(&self)->bool{self.grant_session.as_ref().is_none_or(|session|session.active())}
 }
 
 #[derive(Clone)]

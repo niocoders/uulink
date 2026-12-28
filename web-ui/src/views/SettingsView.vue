@@ -306,6 +306,7 @@ import {
 } from '../api';
 import { desktopBridge, type HostInfo, type UpdateStatus } from '../tauri-bridge';
 import { performServerSwitch } from '../server-switch.mjs';
+import { requestHostStart, withHostStartBlocked } from '../host-readiness.mjs';
 
 const props = defineProps<{
   brandName: string;
@@ -429,11 +430,11 @@ async function applyServerAddress(normalized:string,reset:boolean){
   if(!approveInsecureHttp(normalized)){emit('toast','已取消 HTTP 明文连接；原设置未变更');return;}
   applyingServer.value=true;
   try{
-    const result=await performServerSwitch({
+    const result=await withHostStartBlocked(()=>performServerSwitch({
       target:normalized,getCurrent:getServerBaseUrl,
       probe:probeTarget,stop:stopHostBeforeSwitch,
       commit:()=>setServerBaseUrl(reset?'':normalized),
-    });
+    }));
     if(result==='probe_failed'){emit('toast','连接测试失败，原地址和登录未变更');return;}
     if(result==='changed'){emit('toast','当前设置已变化，请重新确认');return;}
     if(result==='cancelled')return;
@@ -457,12 +458,20 @@ async function resetServerDefault(){await applyServerAddress(normalizeServerUrl(
 async function toggleHostService() {
   if (!hostInfo.value) return;
   try{
-    if (hostInfo.value.agent_running) {await desktopBridge.stopHostAgent();emit('toast','已暂停本机被控服务');}
-    else{
-      if(!getToken()){emit('toast','请先登录设备所属账号');return;}
-      if(!window.confirm('允许当前账号在本次应用运行期间控制本机？远控开始时会显示本机提示。关闭至托盘仍保持授权，可随时暂停或完全退出。'))return;
-      await desktopBridge.startHostAgent({serverUrl:getServerBaseUrl(),token:getToken(),accessPassword:'',confirmed:true,allowInsecureHttp:insecureHttpApproved(getServerBaseUrl())});
-      emit('toast','已授权本机被控，正在连接服务器');
+    if(hostInfo.value.agent_running){
+      await withHostStartBlocked(()=>desktopBridge.stopHostAgent());emit('toast','已暂停本机被控服务');
+    }else{
+      const result=await requestHostStart({
+        session:()=>{const serverUrl=getServerBaseUrl();return {serverUrl,token:getToken(),allowInsecureHttp:insecureHttpApproved(serverUrl)};},
+        status:()=>desktopBridge.getLocalHostStatus(),
+        confirm:origin=>window.confirm('允许当前账号在本次应用运行期间控制本机？\n服务器：'+origin+'\n远控开始时会显示本机提示。关闭至托盘仍保持授权，可随时暂停或完全退出。'),
+        start:params=>desktopBridge.startHostAgent(params),
+      });
+      if(result==='started')emit('toast','已授权本机被控，正在连接服务器');
+      else if(result==='login_required')emit('toast','请先登录设备所属账号');
+      else if(result==='origin_unapproved')emit('toast','请先确认当前服务地址的 HTTP 明文风险');
+      else if(result==='not_idle')emit('toast','本机状态变化或未知，请稍后重试');
+      else if(result==='busy'||result==='session_changed')emit('toast','当前登录或本机状态正在变化，请稍后重试');
     }
   }catch(e){emit('toast',String(e));}finally{await refreshHost();}
 }
