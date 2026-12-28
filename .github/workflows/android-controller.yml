@@ -17,12 +17,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Test origin validation and touch gestures
         run: |
           mkdir -p /tmp/uulink-origin-test
           javac -d /tmp/uulink-origin-test android-controller/app/src/main/java/com/niocoders/uulink/controller/OriginPolicy.java scripts/AndroidOriginPolicyTest.java
           java -cp /tmp/uulink-origin-test com.niocoders.uulink.controller.AndroidOriginPolicyTest
-          node --test scripts/test_touch_controller.mjs
+          node --test scripts/test_touch_controller.mjs scripts/test_android_apk_metadata.mjs
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
@@ -45,7 +48,20 @@ jobs:
             sleep "$((attempt * 20))"
           done
           exit 1
+      - name: Verify and label installable debug APK
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          version="$(sed -nE "s/^[[:space:]]*versionName '([^']+)'[[:space:]]*$/\1/p" android-controller/app/build.gradle)"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          mkdir -p android-artifacts
+          apk="android-artifacts/UULink-Android-Controller-${version}-${sha:0:12}-debug.apk"
+          cp android-controller/app/build/outputs/apk/debug/app-debug.apk "$apk"
+          node scripts/verify_android_apk.mjs "$apk" debug "$sha" > android-artifacts/metadata.json
+          (cd android-artifacts && sha256sum ./*.apk > SHA256SUMS)
+          cat android-artifacts/metadata.json
       - uses: actions/upload-artifact@v4
         with:
           name: uulink-android-controller-debug
-          path: android-controller/app/build/outputs/apk/debug/*.apk
+          path: android-artifacts/
+          if-no-files-found: error

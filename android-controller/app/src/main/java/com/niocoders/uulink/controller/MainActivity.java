@@ -5,6 +5,12 @@ import androidx.activity.OnBackPressedCallback;
 import android.app.AlertDialog;
 import android.content.SharedPreferences;
 import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.content.res.ColorStateList;
+import android.text.TextUtils;
+import android.view.inputmethod.EditorInfo;
 import android.net.Uri;
 import android.net.http.SslError;
 import android.os.Bundle;
@@ -25,6 +31,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.ScrollView;
@@ -36,9 +43,15 @@ import java.net.URI;
  * No JavaScript bridge, credential injection, screen capture or accessibility permissions.
  */
 public final class MainActivity extends ComponentActivity {
-    private static final int GREEN = Color.rgb(0,143,103);
-    private static final int DARK = Color.rgb(18,47,40);
-    private static final int BG = Color.rgb(245,249,247);
+    // Match the shared web/desktop workspace rather than a different Android brand.
+    private static final int BLUE = Color.rgb(36,76,215);
+    private static final int DARK = Color.rgb(23,38,63);
+    private static final int BODY = Color.rgb(70,86,109);
+    private static final int MUTED = Color.rgb(104,121,145);
+    private static final int BG = Color.rgb(247,248,250);
+    private static final int BORDER = Color.rgb(225,229,236);
+    private static final int INPUT_BORDER = Color.rgb(200,209,222);
+    private static final int PALE_BLUE = Color.rgb(237,241,253);
     private SharedPreferences prefs;
     private LinearLayout root;
     private WebView web;
@@ -59,13 +72,25 @@ public final class MainActivity extends ComponentActivity {
     private TextView text(String value, float sp, int color) {
         TextView v = new TextView(this); v.setText(value); v.setTextSize(sp); v.setTextColor(color); return v;
     }
-    private Button button(String title) {
-        Button b = new Button(this); b.setText(title); b.setAllCaps(false); b.setMinHeight(dp(48)); return b;
+    private GradientDrawable surface(int fill,int stroke,float radius) {
+        GradientDrawable d=new GradientDrawable();d.setColor(fill);d.setCornerRadius(dp(radius));
+        if(stroke!=Color.TRANSPARENT)d.setStroke(dp(1),stroke);
+        return d;
+    }
+    private Button button(String title,boolean primary) {
+        Button b=new Button(this);b.setText(title);b.setAllCaps(false);b.setTextSize(14);
+        b.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        b.setTextColor(primary?Color.WHITE:DARK);b.setMinHeight(dp(48));b.setMinimumHeight(dp(48));
+        b.setMinWidth(0);b.setMinimumWidth(0);b.setStateListAnimator(null);
+        b.setPadding(dp(12),0,dp(12),0);b.setBackgroundTintList(null);
+        b.setBackground(new RippleDrawable(ColorStateList.valueOf(primary?0x30FFFFFF:0x20244CD7),
+            surface(primary?BLUE:Color.WHITE,primary?Color.TRANSPARENT:INPUT_BORDER,6),surface(Color.WHITE,Color.TRANSPARENT,6)));
+        return b;
     }
     private void newRoot() {
         root = new LinearLayout(this); root.setOrientation(LinearLayout.VERTICAL); root.setBackgroundColor(BG);
         root.setOnApplyWindowInsetsListener((v,insets) -> {
-            v.setPadding(0,insets.getSystemWindowInsetTop(),0,insets.getSystemWindowInsetBottom());
+            v.setPadding(insets.getSystemWindowInsetLeft(),insets.getSystemWindowInsetTop(),insets.getSystemWindowInsetRight(),insets.getSystemWindowInsetBottom());
             return insets;
         });
         setContentView(root); root.requestApplyInsets();
@@ -75,19 +100,42 @@ public final class MainActivity extends ComponentActivity {
         approvedOrigin = null;
         newRoot();
         LinearLayout card = new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(24),dp(38),dp(24),dp(20));
+        card.setPadding(dp(24),dp(24),dp(24),dp(20));
         ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.addView(card,new ScrollView.LayoutParams(-1,-2));
         root.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
-        TextView kicker=text("UULINK  ·  ANDROID",14,GREEN);card.addView(kicker);
-        TextView title=text("远程连接",32,DARK);title.setPadding(0,dp(12),0,dp(12));card.addView(title);
-        TextView desc=text("控制已授权的电脑。填写你自己部署并信任的 HTTP 或 HTTPS 服务地址，登录后选择设备。",16,DARK);desc.setLineSpacing(dp(3),1);card.addView(desc);
-        EditText server=new EditText(this);server.setSingleLine(true);server.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
-        server.setHint("http://192.168.1.10:9527 或 https://域名");server.setText(prefs.getString("origin",""));LinearLayout.LayoutParams inputLp = new LinearLayout.LayoutParams(-1,dp(54));inputLp.topMargin=dp(24);card.addView(server,inputLp);
-        Button connect=button("连接服务器");connect.setTextColor(Color.WHITE);connect.setBackgroundTintList(android.content.res.ColorStateList.valueOf(GREEN));LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(-1,dp(50));btnLp.topMargin=dp(12);card.addView(connect,btnLp);
+        LinearLayout brand=new LinearLayout(this);brand.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView logo=new ImageView(this);logo.setImageResource(R.drawable.ic_uulink);logo.setContentDescription(null);
+        brand.addView(logo,new LinearLayout.LayoutParams(dp(32),dp(32)));
+        TextView brandName=text("UULink",17,DARK);brandName.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        LinearLayout.LayoutParams brandLp=new LinearLayout.LayoutParams(0,-2,1);brandLp.leftMargin=dp(10);brand.addView(brandName,brandLp);
+        TextView role=text("Android 控制端",12,MUTED);brand.addView(role);
+        card.addView(brand,new LinearLayout.LayoutParams(-1,dp(40)));
+        TextView title=text("连接到 UULink",29,DARK);title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
+        title.setPadding(0,dp(28),0,dp(8));card.addView(title);
+        TextView desc=text("使用自己的远程服务，登录后选择已授权的设备。",15,BODY);desc.setLineSpacing(dp(3),1);card.addView(desc);
+
+        LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(16),dp(16),dp(16),dp(16));panel.setBackground(surface(Color.WHITE,BORDER,8));
+        LinearLayout.LayoutParams panelLp=new LinearLayout.LayoutParams(-1,-2);panelLp.topMargin=dp(26);card.addView(panel,panelLp);
+        TextView label=text("服务地址",14,DARK);label.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));panel.addView(label);
+        EditText server=new EditText(this);server.setId(View.generateViewId());label.setLabelFor(server.getId());server.setSingleLine(true);server.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        server.setImeOptions(EditorInfo.IME_ACTION_GO);server.setTextSize(15);server.setTextColor(DARK);server.setHintTextColor(MUTED);
+        server.setPadding(dp(12),0,dp(12),0);server.setBackground(surface(Color.WHITE,INPUT_BORDER,6));
+        server.setHint("https://域名 或 http://IP:端口");server.setText(prefs.getString("origin",""));
+        LinearLayout.LayoutParams inputLp=new LinearLayout.LayoutParams(-1,dp(52));inputLp.topMargin=dp(8);panel.addView(server,inputLp);
+        TextView help=text("支持 HTTP / HTTPS；需填写完整地址，不含路径。",12,MUTED);help.setPadding(0,dp(8),0,0);panel.addView(help);
+        Button connect=button("连接服务器",true);
+        LinearLayout.LayoutParams btnLp=new LinearLayout.LayoutParams(-1,dp(48));btnLp.topMargin=dp(16);panel.addView(connect,btnLp);
+        server.setOnEditorActionListener((v,action,event)->{
+            if(action==EditorInfo.IME_ACTION_GO){connect.performClick();return true;}return false;
+        });
         if(!homeNotice.isEmpty()){
-            TextView notice=text(homeNotice,14,GREEN);notice.setPadding(0,dp(12),0,0);card.addView(notice);
+            TextView notice=text(homeNotice,14,BLUE);notice.setPadding(0,dp(14),0,0);card.addView(notice);
         }
-        TextView safety=text("HTTPS 推荐 · HTTP 需确认风险 · 不保存密码",13,DARK);safety.setPadding(0,dp(18),0,0);card.addView(safety);
+        LinearLayout safety=new LinearLayout(this);safety.setOrientation(LinearLayout.VERTICAL);safety.setPadding(dp(12),dp(12),dp(12),dp(12));safety.setBackground(surface(PALE_BLUE,Color.TRANSPARENT,6));
+        TextView safetyTitle=text("连接安全",13,DARK);safetyTitle.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));safety.addView(safetyTitle);
+        TextView safetyDesc=text("推荐 HTTPS；HTTP 明文连接必须另行确认风险。本应用不会保存网页登录密码。",12,BODY);safetyDesc.setLineSpacing(dp(2),1);safetyDesc.setPadding(0,dp(4),0,0);safety.addView(safetyDesc);
+        LinearLayout.LayoutParams safetyLp=new LinearLayout.LayoutParams(-1,-2);safetyLp.topMargin=dp(16);card.addView(safety,safetyLp);
+        TextView footer=text("UULink "+BuildConfig.VERSION_NAME+" · 仅控制端",12,MUTED);footer.setGravity(Gravity.CENTER);footer.setPadding(0,dp(22),0,0);card.addView(footer);
         connect.setOnClickListener(v -> {
             try {
                 URI uri=OriginPolicy.validateOrigin(server.getText().toString().trim());
@@ -109,11 +157,14 @@ public final class MainActivity extends ComponentActivity {
     @SuppressWarnings("SetJavaScriptEnabled")
     private void open(URI origin) {
         approvedOrigin=origin;newRoot();
-        LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);bar.setPadding(dp(8),dp(4),dp(8),dp(4));bar.setBackgroundColor(Color.WHITE);
-        status=text(connectionLabel(origin),14,OriginPolicy.isHttp(origin)?Color.rgb(146,64,14):DARK);bar.addView(status,new LinearLayout.LayoutParams(0,-2,1));
-        Button reload=button("刷新");bar.addView(reload);Button stop=button("退出连接");bar.addView(stop);root.addView(bar,new LinearLayout.LayoutParams(-1,dp(50)));
+        LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);bar.setPadding(dp(12),dp(4),dp(8),dp(4));bar.setBackgroundColor(Color.WHITE);
+        status=text(connectionLabel(origin),14,OriginPolicy.isHttp(origin)?Color.rgb(146,64,14):DARK);
+        status.setMaxLines(1);status.setEllipsize(TextUtils.TruncateAt.END);bar.addView(status,new LinearLayout.LayoutParams(0,-2,1));
+        Button reload=button("刷新",false);LinearLayout.LayoutParams reloadLp=new LinearLayout.LayoutParams(-2,dp(48));reloadLp.leftMargin=dp(6);bar.addView(reload,reloadLp);
+        Button stop=button("退出连接",false);LinearLayout.LayoutParams stopLp=new LinearLayout.LayoutParams(-2,dp(48));stopLp.leftMargin=dp(6);bar.addView(stop,stopLp);root.addView(bar,new LinearLayout.LayoutParams(-1,dp(56)));
+        View divider=new View(this);divider.setBackgroundColor(BORDER);root.addView(divider,new LinearLayout.LayoutParams(-1,dp(1)));
         web=new WebView(this);web.setBackgroundColor(BG);root.addView(web,new LinearLayout.LayoutParams(-1,0,1));
-        WebSettings s=web.getSettings();s.setUserAgentString(s.getUserAgentString()+" UULinkAndroidController/0.4.1");s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setAllowFileAccess(false);s.setAllowContentAccess(false);s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);s.setGeolocationEnabled(false);s.setSafeBrowsingEnabled(true);s.setSupportMultipleWindows(false);s.setJavaScriptCanOpenWindowsAutomatically(false);
+        WebSettings s=web.getSettings();s.setUserAgentString(s.getUserAgentString()+" UULinkAndroidController/"+BuildConfig.VERSION_NAME);s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setAllowFileAccess(false);s.setAllowContentAccess(false);s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);s.setGeolocationEnabled(false);s.setSafeBrowsingEnabled(true);s.setSupportMultipleWindows(false);s.setJavaScriptCanOpenWindowsAutomatically(false);
         CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
         web.setWebChromeClient(new WebChromeClient(){
             @Override public void onPermissionRequest(PermissionRequest req){req.deny();}
