@@ -291,6 +291,7 @@
         <DeviceListView
           v-else-if="activeTab === 'devices'"
           :current-user="currentUser"
+          :local-device-id="localDeviceId"
           @open-remote="openRemoteSession"
           @open-mstsc="openMstscTunnel"
           @request-login="showAuthModal = true"
@@ -518,8 +519,16 @@ function handleUserBoxClick() {
 }
 
 const localHost=ref<LocalHostStatus|null>(null);
+const localDeviceId=ref('');
 let localHostTimer:number|undefined;
-async function readLocalHost(){if(isDesktop)localHost.value=await desktopBridge.getLocalHostStatus().catch(()=>null);}
+async function readLocalHost(){
+  if(!isDesktop)return;
+  localHost.value=await desktopBridge.getLocalHostStatus().catch(()=>null);
+  if(!localDeviceId.value){
+    const info=await desktopBridge.getHostInfo().catch(()=>null);
+    if(info?.device_id)localDeviceId.value=info.device_id;
+  }
+}
 async function pauseLocalHost(){try{await desktopBridge.stopHostAgent();showToast('已暂停本机被控服务');}catch(e){showToast(String(e));}finally{await readLocalHost();}}
 
 async function bootstrap() {
@@ -601,6 +610,7 @@ async function logout() {
 }
 
 async function openRemoteSession(payload: { deviceId: string; password: string; openFiles: boolean }) {
+  if(localDeviceId.value && payload.deviceId === localDeviceId.value){showToast('当前设备为本机，不支持远程连接自己');return;}
   if(controllerOpening || activeSession.value)return;
   if(androidShell&&payload.openFiles){showToast('Android 文件选择和下载尚未支持');return;}
   controllerOpening=true;
@@ -615,6 +625,7 @@ async function closeRemoteSession(){
 }
 
 async function openMstscTunnel(payload: { deviceId: string; password: string }) {
+  if(localDeviceId.value && payload.deviceId === localDeviceId.value){showToast('当前设备为本机，不支持 MSTSC 连接自己');return;}
   if(androidShell){showToast('Android 控制端暂不支持 MSTSC');return;}
   try{await desktopBridge.markRdpUsed();}catch(e){showToast(String(e));return;}
   mstscModal.visible = true;

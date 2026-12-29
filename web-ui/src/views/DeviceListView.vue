@@ -118,6 +118,12 @@
           <div class="di-info">
             <div class="di-name-row">
               <span class="di-name">{{ dev.remark || dev.name }}</span>
+              <span
+                v-if="isSelfDevice(dev)"
+                class="badge badge-blue"
+              >
+                本机
+              </span>
               <span class="os-tag">{{ dev.os }}</span>
             </div>
             <div class="di-meta mono">
@@ -134,25 +140,27 @@
           <button
             class="btn btn-primary btn-sm"
             style="flex: 1.15"
-            :disabled="!dev.online"
+            :disabled="!dev.online || isSelfDevice(dev)"
+            :title="isSelfDevice(dev) ? '当前为本机，不可远程连接自己' : '发起远程控制'"
             @click="emit('open-remote', { deviceId: dev.device_id, password: '', openFiles: false })"
           >
-            远程控制
+            {{ isSelfDevice(dev) ? '本机不可远控' : '远程控制' }}
           </button>
           <button
             v-if="!androidShell"
             class="btn btn-mstsc btn-sm"
             style="flex: 1"
-            :disabled="!dev.online"
+            :disabled="!dev.online || isSelfDevice(dev)"
+            :title="isSelfDevice(dev) ? '当前为本机，不可 MSTSC 连接自己' : 'Windows MSTSC 直连'"
             @click="emit('open-mstsc', { deviceId: dev.device_id, password: '' })"
           >
             MSTSC 直连
           </button>
           <button
             class="btn btn-sm"
-            :disabled="!dev.online"
+            :disabled="!dev.online || isSelfDevice(dev)"
             v-if="!androidShell"
-            title="远程文件传输"
+            :title="isSelfDevice(dev) ? '当前为本机' : '远程文件传输'"
             @click="emit('open-remote', { deviceId: dev.device_id, password: '', openFiles: true })"
           >
             文件
@@ -190,7 +198,12 @@ import {
 
 const props = defineProps<{
   currentUser: UserInfo | null;
+  localDeviceId?: string;
 }>();
+
+function isSelfDevice(dev: DeviceItem): boolean {
+  return Boolean(props.localDeviceId && dev.device_id === props.localDeviceId);
+}
 
 const emit = defineEmits<{
   (e: 'open-remote', payload: { deviceId: string; password: string; openFiles: boolean }): void;

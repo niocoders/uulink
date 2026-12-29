@@ -163,12 +163,15 @@
             />
           </div>
 
-          <div class="field-label">请登录设备所属账号，跨账号远控授权功能开发中。</div>
+          <div class="field-label">
+            {{ isSelfCode ? '当前输入的是本机设备代码，不能远程连接自己。' : '请登录设备所属账号，跨账号远控授权功能开发中。' }}
+          </div>
           <div class="action-buttons">
             <button
               class="btn btn-primary btn-lg"
               style="flex: 1.25"
-              :disabled="!cleanRemoteCode"
+              :disabled="!cleanRemoteCode || isSelfCode"
+              :title="isSelfCode ? '不能远程连接本机' : '发起远程连接'"
               @click="startWebRemote"
             >
               <svg
@@ -181,13 +184,14 @@
               >
                 <polygon points="5 3 19 12 5 21 5 3" />
               </svg>
-              <span>远程连接</span>
+              <span>{{ isSelfCode ? '本机不可远控' : '远程连接' }}</span>
             </button>
             <button
               v-if="!androidShell"
               class="btn btn-mstsc btn-lg"
               style="flex: 1"
-              :disabled="!cleanRemoteCode"
+              :disabled="!cleanRemoteCode || isSelfCode"
+              :title="isSelfCode ? '不能 MSTSC 连接本机' : '发起 MSTSC 连接'"
               @click="emit('open-mstsc', { deviceId: cleanRemoteCode, password: remotePwd })"
             >
               <span>MSTSC 连接</span>
@@ -317,6 +321,7 @@ const presets = [
 ];
 
 const cleanRemoteCode = computed(() => remoteCode.value.replace(/\s+/g, ''));
+const isSelfCode = computed(() => Boolean(hostInfo.value?.device_id && cleanRemoteCode.value === hostInfo.value.device_id));
 
 function copyText(text: string, tip: string) {
   navigator.clipboard?.writeText(text).catch(() => {});
