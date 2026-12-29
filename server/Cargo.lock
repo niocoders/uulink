@@ -2329,7 +2329,7 @@ dependencies = [
 
 [[package]]
 name = "uulink-server"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "argon2",
  "axum",

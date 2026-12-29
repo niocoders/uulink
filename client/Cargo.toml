@@ -1,6 +1,6 @@
 [package]
 name = "uulink-client"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 rust-version = "1.99"
 description = "Ultra-lightweight Rust + Tauri v2 remote desktop client (Web streaming + Windows MSTSC bridge)"

@@ -60,12 +60,7 @@ impl Default for ServerConfig {
             max_quality: default_max_quality(),
             ice_servers: vec![
                 IceServerConfig {
-                    urls: "stun:stun.qq.com:3478".to_string(),
-                    username: String::new(),
-                    credential: String::new(),
-                },
-                IceServerConfig {
-                    urls: "stun:stun.miwifi.com:3478".to_string(),
+                    urls: "stun:stun.chat.bilibili.com:3478".to_string(),
                     username: String::new(),
                     credential: String::new(),
                 },

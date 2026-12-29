@@ -458,18 +458,17 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
   closeP2p();
   try {
     const iceServers: RTCIceServer[] = (rawIceServers || [])
-      .filter((s) => s && s.urls)
+      .filter((s) => s && s.urls && !String(s.urls).includes('stun.qq.com') && !String(s.urls).includes('stun.miwifi.com'))
       .map((s) => ({
         urls: s.urls,
         ...(s.username ? { username: s.username } : {}),
         ...(s.credential ? { credential: s.credential } : {}),
       }));
-    if (!iceServers.length) {
-      iceServers.push(
-        { urls: 'stun:stun.qq.com:3478' },
-        { urls: 'stun:stun.miwifi.com:3478' },
-        { urls: 'stun:stun.l.google.com:19302' }
-      );
+    if (!iceServers.some((s) => String(s.urls).includes('bilibili.com'))) {
+      iceServers.unshift({ urls: 'stun:stun.chat.bilibili.com:3478' });
+    }
+    if (iceServers.length < 2) {
+      iceServers.push({ urls: 'stun:stun.l.google.com:19302' });
     }
 
     pc = new RTCPeerConnection({ iceServers });
@@ -846,10 +845,14 @@ onMounted(async () => {
           })
           .catch(() => {});
       } else if (msg.type === 'p2p_ice' && msg.candidate && pc) {
+        const normCand = { ...msg.candidate };
+        if (normCand.sdpMid == null && normCand.sdpMLineIndex == null) {
+          normCand.sdpMLineIndex = 0;
+        }
         if (pc.remoteDescription) {
-          pc.addIceCandidate(msg.candidate).catch(() => {});
+          pc.addIceCandidate(normCand).catch(() => {});
         } else {
-          pendingIce.push(msg.candidate);
+          pendingIce.push(normCand);
         }
       } else if (msg.type === 'monitors') {
         monitors.value = msg.monitors || [];

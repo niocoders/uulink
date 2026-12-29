@@ -142,6 +142,19 @@ impl P2pManager {
             .build();
 
         let mut ice_servers = parse_ice_servers(ice_servers_val);
+        // 确保始终包含国内实测可用的 STUN 节点（避免旧 config.toml 中已失效的 STUN 导致打洞超时）
+        let has_bili = ice_servers
+            .iter()
+            .any(|s| s.urls.iter().any(|u| u.contains("bilibili.com")));
+        if !has_bili {
+            ice_servers.insert(
+                0,
+                RTCIceServer {
+                    urls: vec!["stun:stun.chat.bilibili.com:3478".to_string()],
+                    ..Default::default()
+                },
+            );
+        }
         if ice_servers.is_empty() {
             ice_servers = default_ice_servers();
         }
@@ -179,7 +192,12 @@ impl P2pManager {
             let vid = vid_ice.clone();
             Box::pin(async move {
                 if let Some(c) = cand {
-                    if let Ok(init) = c.to_json() {
+                    if let Ok(mut init) = c.to_json() {
+                        // webrtc-rs 0.11 的 to_json() 常返回 sdpMid=None 且 sdpMLineIndex=None，
+                        // Chromium/WebView2 会直接拒收，必须补齐 sdpMLineIndex=Some(0)！
+                        if init.sdp_mid.is_none() && init.sdp_mline_index.is_none() {
+                            init.sdp_mline_index = Some(0);
+                        }
                         let _ = sig.send(
                             json!({
                                 "type": "p2p_ice",
@@ -378,8 +396,7 @@ impl P2pManager {
 fn default_ice_servers() -> Vec<RTCIceServer> {
     vec![RTCIceServer {
         urls: vec![
-            "stun:stun.qq.com:3478".to_string(),
-            "stun:stun.miwifi.com:3478".to_string(),
+            "stun:stun.chat.bilibili.com:3478".to_string(),
             "stun:stun.l.google.com:19302".to_string(),
         ],
         ..Default::default()
