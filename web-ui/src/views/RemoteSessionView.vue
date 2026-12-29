@@ -30,8 +30,9 @@
           <span
             class="net-tag"
             :class="transportMode === 'p2p' ? 'p2p' : 'relay'"
+            :title="p2pDiag"
           >
-            {{ transportMode === 'p2p' ? 'WebRTC' : 'WebSocket 中继' }}
+            {{ transportMode === 'p2p' ? 'P2P 直连' : 'WebSocket 中继' }}
           </span>
           <i>|</i>
           <span class="mono">{{ rttMs }}ms</span>
@@ -334,6 +335,7 @@ const fps = ref(0);
 const canvasW = ref(1920);
 const canvasH = ref(1080);
 const transportMode = ref<'relay' | 'p2p'>('relay');
+const p2pDiag = ref('P2P 初始化中...');
 
 const remoteDir = ref('.');
 const fileItems = ref<RemoteFileItem[]>([]);
@@ -472,15 +474,29 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
     }
 
     pc = new RTCPeerConnection({ iceServers });
+    let localCands = 0;
+    let hasSrflx = false;
+    let resolveGather: (() => void) | null = null;
 
     pc.onicecandidate = (ev) => {
       if (ev.candidate) {
+        localCands += 1;
+        if (ev.candidate.candidate?.includes(' srflx ')) hasSrflx = true;
         sendWs({ type: 'p2p_ice', candidate: ev.candidate.toJSON() });
+        if (hasSrflx && resolveGather) { resolveGather(); resolveGather = null; }
+      } else if (resolveGather) {
+        resolveGather();
+        resolveGather = null;
       }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      p2pDiag.value = `ICE: ${pc?.iceConnectionState || '-'} | Conn: ${pc?.connectionState || '-'} | 本地候选: ${localCands}`;
     };
 
     pc.onconnectionstatechange = () => {
       const st = pc?.connectionState;
+      p2pDiag.value = `ICE: ${pc?.iceConnectionState || '-'} | Conn: ${st || '-'} | 本地候选: ${localCands}`;
       if (st === 'failed' || st === 'disconnected' || st === 'closed') {
         transportMode.value = 'relay';
       }
@@ -491,6 +507,7 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
     framesDc.binaryType = 'arraybuffer';
     framesDc.onopen = () => {
       transportMode.value = 'p2p';
+      p2pDiag.value = `P2P 直连已建立 (ICE: ${pc?.iceConnectionState || 'connected'})`;
       emit('toast', '已建立 WebRTC P2P 直连（0 服务器带宽消耗）');
     };
     framesDc.onclose = () => {
@@ -506,9 +523,21 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+    // 等待最多 1.5 秒让本地 Host + STUN srflx 候选直接内嵌进 SDP Offer，大幅提升打洞成功率
+    if (pc.iceGatheringState !== 'complete' && !hasSrflx) {
+      await new Promise<void>((resolve) => {
+        resolveGather = resolve;
+        window.setTimeout(() => {
+          resolveGather = null;
+          resolve();
+        }, 1500);
+      });
+    }
+    const finalOfferSdp = pc.localDescription?.sdp || offer.sdp;
+    p2pDiag.value = `已发送 Offer（本地候选 ${localCands} 个），等待被控端 Answer...`;
     sendWs({
       type: 'p2p_offer',
-      sdp: offer.sdp,
+      sdp: finalOfferSdp,
       ice_servers: iceServers,
     });
   } catch {
@@ -817,6 +846,7 @@ onMounted(async () => {
     if(disposed||terminalReason)return;
     if (ev.data instanceof Blob) {
       // Mixed transport hosts may send duplicate relay frames. Fall back if P2P stops delivering.
+      if(framesDc?.readyState==='open' && (lastP2pAt===0 || performance.now()-lastP2pAt<3000))return;
       if(lastP2pAt>0 && performance.now()-lastP2pAt<1500)return;
       transportMode.value="relay";
       renderFrame(ev.data);

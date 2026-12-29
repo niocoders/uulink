@@ -429,6 +429,7 @@ import {
   apiRequest,
   formatDeviceCode,
   getServerBaseUrl,
+  insecureHttpApproved,
   needsHttpConsent,
   getToken,
   setToken,
@@ -541,6 +542,16 @@ async function bootstrap() {
     if (getToken()) {
       try {
         currentUser.value = await apiRequest<UserInfo>('/api/auth/me');
+        if (isDesktop && currentUser.value) {
+          await desktopBridge.startHostAgent({
+            serverUrl: getServerBaseUrl(),
+            token: getToken(),
+            accessPassword: '',
+            confirmed: true,
+            allowInsecureHttp: insecureHttpApproved(getServerBaseUrl()),
+          }).catch(() => {});
+          await readLocalHost();
+        }
       } catch {
         setToken('');
         currentUser.value = null;
@@ -568,6 +579,16 @@ async function onAuthenticated(user: UserInfo) {
   if (user.role === 'admin') activeTab.value = 'admin';
   showAuthModal.value = false;
   showToast(`已登录账号：${user.username}`);
+  if (isDesktop) {
+    await desktopBridge.startHostAgent({
+      serverUrl: getServerBaseUrl(),
+      token: getToken(),
+      accessPassword: '',
+      confirmed: true,
+      allowInsecureHttp: insecureHttpApproved(getServerBaseUrl()),
+    }).catch(() => {});
+    await readLocalHost();
+  }
 }
 
 async function logout() {

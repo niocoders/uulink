@@ -323,15 +323,31 @@ impl P2pManager {
             .create_answer(None)
             .await
             .map_err(|e| format!("生成 SDP Answer 失败: {e}"))?;
+
+        let mut gather_complete = pc.gathering_complete_promise().await;
         pc.set_local_description(answer.clone())
             .await
             .map_err(|e| format!("设置 LocalDescription 失败: {e}"))?;
+
+        // 等待最多 1.8 秒让本地 Host + STUN srflx 候选全部收集完成并直接内嵌进 SDP Answer，
+        // 彻底避免 trickle ICE 在浏览器与 webrtc-rs 之间的兼容性或丢包问题！
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_millis(1800),
+            gather_complete.recv(),
+        )
+        .await;
+
+        let final_sdp = pc
+            .local_description()
+            .await
+            .map(|d| d.sdp)
+            .unwrap_or(answer.sdp);
 
         let _ = signal_tx.send(
             json!({
                 "type": "p2p_answer",
                 "viewer_id": viewer_id,
-                "sdp": answer.sdp
+                "sdp": final_sdp
             })
             .to_string(),
         );

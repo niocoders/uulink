@@ -1,14 +1,12 @@
 import { isTauriEnv } from './tauri-bridge';
 import {normalizeServerUrl,needsHttpConsent,httpConsentGranted,confirmHttpConsent} from './server-origin.mjs';
 export {normalizeServerUrl,needsHttpConsent};
-export function insecureHttpApproved(origin:string):boolean{return httpConsentGranted(origin,sessionStorage);}
-export function approveInsecureHttp(origin:string):boolean{return confirmHttpConsent(origin,sessionStorage,approved=>window.confirm('HTTP 明文连接：'+approved+'\n账号密码、设备信息和远控内容可能被网络中的第三方读取或篡改。仅在可信内网/VPN使用；仍要继续吗？'));}
+export function insecureHttpApproved(origin:string):boolean{return httpConsentGranted(origin,localStorage);}
+export function approveInsecureHttp(origin:string):boolean{return confirmHttpConsent(origin,localStorage,approved=>window.confirm('HTTP 明文连接：'+approved+'\n账号密码、设备信息和远控内容可能被网络中的第三方读取或篡改。仅在可信内网/VPN使用；仍要继续吗？'));}
 
 const LS_SERVER = 'uulink_server_url';
 const LS_TOKEN = 'uulink_auth_token';
 const TOKEN_ORIGIN = 'uulink_auth_origin';
-// Never import a legacy durable bearer into a new process. Re-authenticate after upgrade.
-localStorage.removeItem(LS_TOKEN);
 const LS_RECENT = 'uulink_recent_devices';
 export const LS_DEFAULT_PRESET = 'uulink_default_preset';
 
@@ -44,13 +42,12 @@ export function setServerBaseUrl(url: string) {
 
 export function getToken(): string {
   const origin=getServerBaseUrl();
-  return insecureHttpApproved(origin)&&sessionStorage.getItem(TOKEN_ORIGIN)===origin?sessionStorage.getItem(LS_TOKEN)||'':'';
+  return insecureHttpApproved(origin)&&localStorage.getItem(TOKEN_ORIGIN)===origin?localStorage.getItem(LS_TOKEN)||'':'';
 }
 
 export function setToken(token: string) {
-  localStorage.removeItem(LS_TOKEN);
-  if(token){sessionStorage.setItem(TOKEN_ORIGIN,getServerBaseUrl());sessionStorage.setItem(LS_TOKEN,token);}
-  else{sessionStorage.removeItem(LS_TOKEN);sessionStorage.removeItem(TOKEN_ORIGIN);}
+  if(token){localStorage.setItem(TOKEN_ORIGIN,getServerBaseUrl());localStorage.setItem(LS_TOKEN,token);}
+  else{localStorage.removeItem(LS_TOKEN);localStorage.removeItem(TOKEN_ORIGIN);}
 }
 
 export function getWsBaseUrl(): string {
