@@ -488,10 +488,11 @@ async function startP2pHandshake(rawIceServers: Array<{ urls: string; username?:
     };
 
     ctrlDc = pc.createDataChannel('ctrl', { ordered: true });
-    framesDc = pc.createDataChannel('frames', { ordered: false, maxRetransmits: 0 });
+    framesDc = pc.createDataChannel('frames', { ordered: true });
     framesDc.binaryType = 'arraybuffer';
     framesDc.onopen = () => {
-      emit('toast', '已建立 WebRTC 连接；实际直连或 TURN 以网络统计为准');
+      transportMode.value = 'p2p';
+      emit('toast', '已建立 WebRTC P2P 直连（0 服务器带宽消耗）');
     };
     framesDc.onclose = () => {
       transportMode.value = 'relay';

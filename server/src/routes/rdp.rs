@@ -258,7 +258,7 @@ pub async fn download_rdp_file(
          redirectclipboard:i:1\r\n\
          redirectprinters:i:0\r\n\
          autoreconnection enabled:i:1\r\n\
-         authentication level:i:2\r\n\
+         authentication level:i:0\r\n\
          negotiate security layer:i:1\r\n",
         q.address.trim()
     );

@@ -10,6 +10,7 @@ use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::MediaEngine;
 use webrtc::api::APIBuilder;
 use webrtc::data_channel::data_channel_message::DataChannelMessage;
+use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 use webrtc::data_channel::RTCDataChannel;
 use webrtc::ice_transport::ice_candidate::{RTCIceCandidate, RTCIceCandidateInit};
 use webrtc::ice_transport::ice_server::RTCIceServer;
@@ -25,11 +26,13 @@ pub struct P2pPeer {
     pub pc: Arc<RTCPeerConnection>,
     pub frames_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>>,
     pub frames_open: Arc<AtomicBool>,
+    pub remote_desc_ready: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
 pub struct P2pManager {
     peers: Arc<Mutex<HashMap<String, Arc<P2pPeer>>>>,
+    pending_ice: Arc<Mutex<HashMap<String, Vec<RTCIceCandidateInit>>>>,
     frame_seq: Arc<AtomicU32>,
     authorized:Arc<Mutex<HashSet<String>>>,
 }
@@ -38,6 +41,7 @@ impl P2pManager {
     pub fn new() -> Self {
         Self {
             peers: Arc::new(Mutex::new(HashMap::new())),
+            pending_ice: Arc::new(Mutex::new(HashMap::new())),
             frame_seq: Arc::new(AtomicU32::new(1)),
             authorized:Arc::new(Mutex::new(HashSet::new())),
         }
@@ -47,6 +51,7 @@ impl P2pManager {
     pub async fn revoke(&self,viewer:&str){
         let removed={
             let Ok(mut active)=self.authorized.lock()else{return};active.remove(viewer);
+            if let Ok(mut pending)=self.pending_ice.lock(){pending.remove(viewer);}
             let peer=self.peers.lock().ok().and_then(|mut map|map.remove(viewer));
             if let Some(ref p)=peer{p.frames_open.store(false,Ordering::Relaxed);}peer
         };
@@ -152,11 +157,13 @@ impl P2pManager {
 
         let frames_dc: Arc<Mutex<Option<Arc<RTCDataChannel>>>> = Arc::new(Mutex::new(None));
         let frames_open = Arc::new(AtomicBool::new(false));
+        let remote_desc_ready = Arc::new(AtomicBool::new(false));
 
         let peer = Arc::new(P2pPeer {
             pc: pc.clone(),
             frames_dc: frames_dc.clone(),
             frames_open: frames_open.clone(),
+            remote_desc_ready: remote_desc_ready.clone(),
         });
 
         let inserted={
@@ -222,6 +229,13 @@ impl P2pManager {
             let vid = vid_dc.clone();
             Box::pin(async move {
                 if label == "frames" {
+                    // webrtc-rs 收到远端创建的 DataChannel 时可能已处于 Open 状态，需立即激活！
+                    if dc.ready_state() == RTCDataChannelState::Open {
+                        if let Ok(mut g) = slot.lock() {
+                            *g = Some(dc.clone());
+                        }
+                        open_flag.store(true, Ordering::Relaxed);
+                    }
                     let dc_for_open = dc.clone();
                     let slot_open = slot.clone();
                     let flag_open = open_flag.clone();
@@ -275,6 +289,18 @@ impl P2pManager {
             .await
             .map_err(|e| format!("设置 RemoteDescription 失败: {e}"))?;
 
+        // 标记远端 SDP 就绪，并立刻冲刷早到的 ICE 候选，彻底消除打洞竞态！
+        remote_desc_ready.store(true, Ordering::Release);
+        let queued_ice: Vec<RTCIceCandidateInit> = self
+            .pending_ice
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&viewer_id))
+            .unwrap_or_default();
+        for init in queued_ice {
+            let _ = pc.add_ice_candidate(init).await;
+        }
+
         let answer = pc
             .create_answer(None)
             .await
@@ -296,16 +322,28 @@ impl P2pManager {
     }
 
     pub async fn handle_ice_candidate(&self, viewer_id: &str, cand_val: &Value) {
-        let pc_opt = self
-            .peers
-            .lock()
-            .ok()
-            .and_then(|map| map.get(viewer_id).map(|p| p.pc.clone()));
-        let Some(pc) = pc_opt else {
+        let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(cand_val.clone()) else {
             return;
         };
-        if let Ok(init) = serde_json::from_value::<RTCIceCandidateInit>(cand_val.clone()) {
+        if init.candidate.trim().is_empty() {
+            return;
+        }
+        let ready_pc = self.peers.lock().ok().and_then(|map| {
+            map.get(viewer_id).and_then(|p| {
+                if p.remote_desc_ready.load(Ordering::Acquire) {
+                    Some(p.pc.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(pc) = ready_pc {
             let _ = pc.add_ice_candidate(init).await;
+        } else if let Ok(mut pending) = self.pending_ice.lock() {
+            let entry = pending.entry(viewer_id.to_string()).or_default();
+            if entry.len() < 64 {
+                entry.push(init);
+            }
         }
     }
 
@@ -323,6 +361,7 @@ impl P2pManager {
 
     pub async fn close_all(&self) {
         if let Ok(mut active)=self.authorized.lock(){active.clear();}
+        if let Ok(mut pending)=self.pending_ice.lock(){pending.clear();}
         let all: Vec<Arc<P2pPeer>> = self
             .peers
             .lock()
